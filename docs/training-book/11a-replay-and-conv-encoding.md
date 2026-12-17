@@ -70,7 +70,7 @@ Two structural bottlenecks in the Stage 1 feedforward architecture (`brain.js` a
 1. **Ambiguous Continuous Rotation Encoding:** Representing triangle orientation as a continuous scalar (`0, 0.25, 0.5, 0.75`) implies an ordinal relationship that does not exist on the board ($90^\circ$ is not numerically "between" $0^\circ$ and $180^\circ$ in terms of edge adjacency).
 2. **Spatial Flattening:** Flattening the $10\times 10$ grid into a `401`-element vector (`401 inputs → [200 hidden] → 400 outputs`) destroys two-dimensional neighborhood topology, forcing the network to re-learn the same $3\times 3$ enclosure pattern separately at every `(x, y)` coordinate.
 
-**The Unified Spatial Solution (`src/server/ConvNetwork.cjs`):**
+**The Unified Spatial Solution (`src/ai/ConvNetwork.cjs`):**
 We replaced the flat vector with a **`10×10×18` canonical one-hot tensor** fed into a 3-layer convolutional trunk (`[ToroidalPad2D + 3×3 Conv2D + BatchNorm + ReLU]`) that branches into dual Policy and Value heads.
 
 ![2-Head ConvNet Architecture — Triantica Champion (TF-B15)](./assets/diagrams/convnet-architecture.svg)
@@ -241,11 +241,11 @@ Once `Conv3` produces the `[B, 10, 10, 64]` spatial feature representation (wher
 - Territory consists of contiguous edge-connected regions, which 2D convolutions naturally aggregate across space.
 
 **Empirical Validation Across Stages (`TF-B5` → `TF-B15`):**
-- **Lossless Roundtrip State Encoding:** Unit verification confirmed that `getCanonicalState(player)` in the core board engine (`src/core/GridManager.js`) and `encodeBoardState()` in the convolutional network (`src/server/ConvNetwork.cjs`) capture `100%` of both triangles in every cell with strict move-order invariance.
+- **Lossless Roundtrip State Encoding:** Unit verification confirmed that `getCanonicalState(player)` in the core board engine (`src/core/GridManager.js`) and `encodeBoardState()` in the convolutional network (`src/ai/ConvNetwork.cjs`) capture `100%` of both triangles in every cell with strict move-order invariance.
 - **Fast Hardware Execution:** On the Mac Studio M2 Ultra (`batchSize = 256`), a 20-cycle 1-ply Actor-Critic run (`TF-B5`/`TF-B6`) completed in just `42 minutes` (`~2.1 min/cycle`).
 - **Foundation for Search Mastery:** While the standalone 1-ply ConvNet matched the dense baseline (`50%` vs Random, `0%` vs Heuristic) prior to tree search, pairing this exact `10×10×18` 2-Head ConvNet with MCTS unlocked **`79% → 87% → 100%` vs Random** and **`63% → 90% → 99%` Raw / `100%` +Safety vs Heuristic**.
 
-**System Component:** 2-Head Convolutional Actor-Critic Network (`src/server/ConvNetwork.cjs`)
+**System Component:** 2-Head Convolutional Actor-Critic Network (`src/ai/ConvNetwork.cjs`)
 
 ---
 

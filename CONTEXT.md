@@ -1,346 +1,138 @@
-# Triantica Project Context
+# Triantica Project Context & Maintainer Guide
 
-**Last Updated:** 2026-10-28 18:35 CET
-**Status:** ✅ `TF-B14` Completed — **New Record `90.0%` Peak (`88%` P1 / `92%` P2) & `80.1%` 10-Cycle Avg vs Heuristic (`100%` vs Random)**; `TF-B14_best_network.json` promoted to `trainedAI_network.json`
-**Official Execution Plan:** [`docs/EXECUTION_ROADMAP.md`](./docs/EXECUTION_ROADMAP.md)
-
-## Quick Start (for Augusto)
-
-```bash
-cd ~/.openclaw/workspace/triantica
-npm test                  # Run 17 validation tests
-npm run test:ai           # Run AI integration tests (AI vs Random, AI vs AI)
-npm run experiment -- --type vs-random --count 100
-npm run serve             # Start API server on :8080
-```
-
-See `README_QUICKSTART.md` for full instructions.
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────┐
-│            GAME LOGIC (src/core/)                │
-│  GridManager.js - Pure JS, no dependencies       │
-│  GameSession.js - Orchestrates games            │
-└─────────────────────────────────────────────────┘
-                      │
-        ┌─────────────┴─────────────┐
-        ▼                           ▼
-┌───────────────┐           ┌───────────────┐
-│    BROWSER    │           │   NODE.JS     │
-│ (Phaser UI)   │           │  (Server)    │
-├───────────────┤           ├───────────────┤
-│ game.js       │           │ server.js     │
-│ (visual only) │           │ runExperiment │
-│               │           │               │
-│ BrowserPlayer │           │ RandomPlayer  │
-│ (Human UI)    │           │ AIPlayer ✅   │
-└───────────────┘           └───────────────┘
-        │                           │
-        └─────────────┬─────────────┘
-                      ▼
-              ┌───────────────┐
-              │  GameLogger   │
-              │  (Unified)    │
-              └───────────────┘
-```
-
-## Key Files
-
-| File | Purpose | Status |
-|------|---------|--------|
-| `src/core/GridManager.js` | Pure game logic | ✅ Validated |
-| `src/core/GameSession.js` | Game orchestration | ✅ Validated |
-| `src/players/RandomPlayer.js` | Baseline opponent | ✅ Validated |
-| `src/players/AIPlayer.js` | Neural network AI | ✅ Integrated |
-| `src/data/GameLogger.js` | Unified & `HumanGameLogger` telemetry logging | ✅ Validated |
-| `src/server/runExperiment.js` | CLI runner | ✅ Created |
-| `src/server/server.js` | Express API | ✅ Created |
-| `tests/validate.js` | 20 automated tests (incl. `HumanGameLogger`) | ✅ All pass |
-| `tests/test_ai_integration.js` | AI integration tests | ✅ Working |
-| `AIPlayer.js` (original) | Legacy neural net | 📦 Preserved (not deleted) |
-| `game.js` (original) | Phaser scenes | ✅ Still works |
-
-## Baseline Results
-
-| Experiment | P1 Wins | P2 Wins | Draws | AI Win Rate |
-|-----------|---------|---------|-------|-------------|
-| Random vs Random (100) | 44 | 50 | 6 | — |
-| AI vs Random (50) | 28 | 22 | 0 | 56% |
-| Random vs AI (50) | 24 | 23 | 3 | 46% |
-| AI vs AI (10) | 6 | 4 | 0 | — |
-
-**Finding:** The pre-trained AI network wins ~51% vs random — barely above coin-flip. The network needs retraining to develop meaningful strategy.
-
-## What's Been Done
-
-### Phase 1-3: Complete ✅
-- Documentation, architecture refactoring, GridManager extraction
-- All 17 validation tests pass
-- Cluster adjacency bug fixed
-- Coordinate convention documented
-
-### Phase 4: AIPlayer Integration & Human-vs-AI Telemetry ✅
-- Refactored `AIPlayer.js` to extend `PlayerInterface`
-- Uses `GridManager` directly (no Phaser dependency)
-- `brain.js` resolved via dynamic import (ESM-safe) for browser inference
-- Training uses `@tensorflow/tfjs-node` with Metal GPU acceleration (Node v20 LTS)
-- Three experiment modes working: AI vs Random, Random vs AI, AI vs AI
-- `calculateImmediateRewardVector` uses `GridManager.clone()` instead of JSON.parse/stringify
-- `runSelfPlayGame` method preserved for training
-- **`HumanGameLogger` (`game.js` & `src/data/GameLogger.js`):** Captures pre-move `10×10×18` canonical one-hot state (`1,800` floats) and `401`-float legacy state for every human and AI ply in `HvAI` mode, persists up to 100 games in a `localStorage` FIFO ring buffer (`triantica_human_games`), and provides a one-click **📤 Export & Flush** button next to the scoreboard.
-
-## Known Issues / Lessons
-
-1. **brain.js ESM resolution:** `require()` doesn't work in ESM context. Use `await import('brain.js')` with `mod.default || mod` fallback. (Browser inference only — training uses TF.js.)
-2. **async _getBrain():** Must `await` the result — missing `await` was the cause of "NeuralNetwork is not a constructor".
-3. **TF.js Node version:** Requires Node v20 LTS. Node v25's V8 engine breaks `tfjs-node` native bindings. Use `fnm use v20.20.2`.
-3. **Coordinate convention:** `placeTriangle(x, y)` → `grid[y][x]` (row-major).
-4. **Cluster adjacency:** Same-cell triangles share a corner, not a diagonal group.
-5. **AI performance:** Pre-trained network is barely above random. This is the baseline to improve.
-
-## Next Steps (See [`docs/EXECUTION_ROADMAP.md`](./docs/EXECUTION_ROADMAP.md))
-
-1. **Phase 1 (Active — `TF-B14`):** Fix Bottleneck 1 (`45,000` sliding-window replay buffer + Cosine LR `0.0004 → 0.0001` + automatic `*_best_network.json` checkpointing) and evaluate the ceiling of **100% pure network self-play** (`Dual-Side QuiescenceMCTS-50`) under the current 2D hybrid topology (`Bounded Placement / Toroidal Enclosure`).
-2. **Phase 2 (Official 2D Release — `2d-variant` branch & `v1.0.0-2d` tag):** Finalize `TF-B14` metrics, promote the best checkpoint to `trainedAI_network.json`, commit, push, tag `v1.0.0-2d`, and publish the completed 2D game to its own dedicated **`2d-variant`** GitHub branch (so GitHub Pages can be pointed to `2d-variant` anytime for A/B comparison), while continuing 3D development under `main`.
-3. **Phase 3 (3D Capability & Full Edge Symmetry):** Enable full toroidal corner placement (`hasCorner` wrapping), implement Bottleneck 2 (Toroidal Circular Padding in `TFConvNetwork`) and Bottleneck 3 (Inference-Time Tactical Safety Filter in `ConvNetwork.predictMove`), and generalize `GridManager` to arbitrary 3D triangulated manifolds $G = (V_T, E_{\text{edge}}, E_{\text{vertex}})$.
-4. **Phase 4 (Manifold Symmetry Augmentation):** Tackle Bottleneck 4 ($D_4$ dihedral / toroidal / gauge symmetry exploitation) after all 3D-compatible training upgrades are verified.
+**Last Updated:** 2026-12-17  
+**Current Production Status:** ✅ **Phase 3 Complete (`TF-B15` Champion Deployed)** — Full $T^2$ Toroidal Manifold (`toroidalPlacement = true`) + Circular Convolutions (`ToroidalPad2D`) + Inference-Time Tactical Safety Filter (`topK = 12`).  
+**Deployed Champion (`trainedAI_network.json`):** `TF-B15_best_network.json` (`99.0%` Peak / `95.9%` 10-Cycle Avg Raw 1-Ply Policy vs. `HeuristicPlayer`, **`100.0%` (`1,000W / 0L / 0D` across all 10 cycles) with Tactical Safety Filter**, `100.0%` vs. `RandomPlayer`).  
+**Official 2D Baseline Branch:** `2d-variant` (Git tag `v1.0.0-2d`, powered by `TF-B14_best_network.json`: `90.0%` Peak / `80.1%` Avg vs. `HeuristicPlayer` under planar-corner / toroidal-enclosure hybrid topology).  
+**Canonical Experiment Reference:** [`docs/training-book/09-experiment-reference.md`](./docs/training-book/09-experiment-reference.md) and [`dashboard/experiments.json`](./dashboard/experiments.json)  
+**Architectural Roadmap:** [`docs/EXECUTION_ROADMAP.md`](./docs/EXECUTION_ROADMAP.md)
 
 ---
 
-## Dashboard Data Management
+## Quick Start (Maintainer & Developer Commands)
 
-### Architecture Overview
-
-The project uses a **dual-branch deployment**:
-
-```
-main       → Source code + dashboard/experiments.json + dashboard/data/ files
-              ↓
-GitHub Pages deploys directly from `main` branch root (`/`)
+```bash
+npm test                  # Run all 20 automated validation tests (GridManager, Sessions, HumanGameLogger)
+npm run test:ai           # Run AI integration tests (AI vs Random, AI vs AI)
+npm run dev               # Start local Vite dev server (http://localhost:5173)
+npm run build             # Build production bundle to dist/
+npm run serve             # Start local Express API server on :8080
 ```
 
-**GitHub Pages URL:** `https://augusto-espinel.github.io/Triantica/dashboard/`
+See [`README_QUICKSTART.md`](./README_QUICKSTART.md) for full training and evaluation CLI flags.
 
-### How to Add New Experiment Data
+---
 
-When running a new training experiment:
+## Unified Architecture Overview
 
-1. **Run the experiment** (creates data files in `dashboard/data/`):
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                  CORE GAME ENGINE (src/core/GridManager.js)          │
+│  • Dual Face-Adjacency Manifold Graph G = (V_T, E_edge, E_vertex)    │
+│  • Full T² Toroidal Topology (main) & Hybrid 2D (2d-variant)         │
+│  • Canonical 10×10×18 One-Hot State Encoding (getCanonicalState)     │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │
+             ┌─────────────────────┴─────────────────────┐
+             ▼                                           ▼
+┌─────────────────────────────────┐         ┌─────────────────────────────────┐
+│     BROWSER / PWA CLIENT        │         │     NODE.JS TRAINING SERVER     │
+├─────────────────────────────────┤         ├─────────────────────────────────┤
+│ game.js (Phaser 3 Neon Manifold)│         │ src/server/train_tfjs.cjs       │
+│  • 2.5D Tilted Toroidal Viewport│         │  • TFConvNetwork + ToroidalPad2D│
+│  • Mode A Stencil / Mode B Ghost│         │  • QuiescenceMCTS.cjs (50 sims) │
+│  • Easy / Medium / Hard AI Tiers│         │  • ReplayBuffer.cjs (45K FIFO)  │
+│ AIPlayer.js (BrowserConvNetwork)│         │ src/ai/ConvNetwork.cjs (Pure JS)│
+└────────────────┬────────────────┘         └────────────────┬────────────────┘
+                 │                                           │
+                 └─────────────────────┬─────────────────────┘
+                                       ▼
+                         ┌───────────────────────────┐
+                         │ TELEMETRY & DATA PIPELINE │
+                         ├───────────────────────────┤
+                         │ src/data/GameLogger.js    │
+                         │  • HumanGameLogger (FIFO) │
+                         │ dashboard/data/TF-B*.json │
+                         └───────────────────────────┘
+```
+
+---
+
+## Key Repository Files & Status
+
+| File | Purpose | Status |
+| :--- | :--- | :--- |
+| `src/core/GridManager.js` | Pure game logic, $T^2$ manifold graph, `isValidMove`, `executeMove`, `getCanonicalState` | ✅ Production |
+| `src/ai/ConvNetwork.cjs` | Pure-JS 2-Head ConvNet (`ToroidalPad2D`) + $O(1)$ `countWouldBeEnclosed` + $5\times 5$ Safety Filter | ✅ Production |
+| `src/server/train_tfjs.cjs` | Hardware-accelerated `@tensorflow/tfjs-node` self-play & 3-way evaluation pipeline | ✅ Production |
+| `src/server/MCTS.cjs` | Batched PUCT Monte Carlo Tree Search (`mctsBatchSize = 8`, root-perspective backups) | ✅ Production |
+| `src/server/QuiescenceMCTS.cjs` | Forced greedy enclosure-cascade rollouts at non-quiet MCTS leaves + root risk shaping | ✅ Production |
+| `src/server/ReplayBuffer.cjs` | Sliding-window circular FIFO experience replay buffer (`45,000` default capacity) | ✅ Production |
+| `AIPlayer.js` | Browser AI player (`BrowserConvNetwork` + Top-12 Safety Filter + `brain.js` legacy fallback) | ✅ Production |
+| `src/players/AIPlayer.js` | Node.js `PlayerInterface` wrapper around `ConvNetwork.cjs` and legacy `brain.js` | ✅ Production |
+| `src/players/HeuristicPlayer.js` | Deterministic greedy enclosure & cluster-expansion baseline opponent | ✅ Production |
+| `src/data/GameLogger.js` | Unified match telemetry & `HumanGameLogger` (`schemaVersion: "2.0-canonical"`) | ✅ Production |
+| `game.js` | Phaser 3 *Neon Manifold* UI (`BootScene`, `MenuScene`, `GameScene`, 2.5D toroidal viewport, tutorial) | ✅ Production |
+| `trainedAI_network.json` | Deployed champion weights (`TF-B15_best_network.json`, Cycle 7) | ✅ Deployed |
+| `docs/TRAINING_BOOK.md` | Entry point to the 18-chapter modular RL Training Book (`docs/training-book/`) | ✅ Complete (v4.3) |
+| `tests/validate.js` | 20 automated validation tests covering engine rules, sessions, and `HumanGameLogger` | ✅ 20/20 Pass |
+
+---
+
+## Single Source of Truth for Experiment Results
+
+To avoid stale or conflicting numbers across documentation files, **do not hardcode duplicate experiment summary tables** in general architecture or setup guides. Instead, reference:
+
+1. **[`docs/training-book/09-experiment-reference.md`](./docs/training-book/09-experiment-reference.md):** Complete cross-stage benchmark table (`exp12` through `TF-B15`), telemetry signatures, and hyperparameter glossary.
+2. **[`docs/training-book/11e-quiescence-mcts-and-torus-mastery.md`](./docs/training-book/11e-quiescence-mcts-and-torus-mastery.md):** Detailed cycle-by-cycle breakdown of `TF-B12`, `TF-B13`, `TF-B14`, and `TF-B15`.
+3. **[`dashboard/experiments.json`](./dashboard/experiments.json) & `dashboard/data/*.json`:** Authoritative machine-readable telemetry rendered on the [Live Dashboard](https://augusto-espinel.github.io/Triantica/dashboard/).
+
+---
+
+## Critical Engineering Invariants & Lessons Learned
+
+For the full forensic post-mortems of all 14 bugs discovered and fixed during development, see **[`docs/training-book/07-critical-bugs-and-audits.md`](./docs/training-book/07-critical-bugs-and-audits.md)**. Keep these core invariants in mind whenever modifying the engine or training loop:
+
+1. **Diagonal Slot Geometry (`GridManager.getDiagonalGroup`):**
+   - Group 0 (`╱` slash): rotations `0` and `2`. Group 1 (`╲` backslash): rotations `1` and `3`.
+   - Two triangles in the same cell **must belong to the same diagonal group** and have opposite rotations (`rot0 + rot2` or `rot1 + rot3`). Crossing diagonals physically overlaps by 50% and is illegal.
+2. **Canonical `10×10×18` Encoding (`GridManager.getCanonicalState`):**
+   - Because two triangles in a full cell share the same diagonal group, the two 9-channel cell slots **must** be partitioned by `rotation < 2` (`Slot 0: rot ∈ {0, 1}`) vs. `rotation >= 2` (`Slot 1: rot ∈ {2, 3}`), never by diagonal group.
+3. **Enclosure Extra-Turn Invariant & Risk Asymmetry:**
+   - Claiming $\ge 1$ enclosed triangle grants an immediate extra turn (`claimed > 0` $\implies$ active player retains the turn). Therefore, an enclosing move **never** carries immediate opponent enclosure risk (`risk = 0`). Only non-enclosing moves (`claimed === 0`) pass the turn to the opponent and can leave 3-sided cavities vulnerable to opponent enclosure cascades.
+4. **Policy Cross-Entropy Scaling (`TFConvNetwork.trainBatchWithIsolation`):**
+   - Because MCTS policy targets $\pi(a)$ form a probability distribution summing to $1.0$ across 400 actions, cross-entropy loss must be **summed over the 400 actions and averaged over the batch** (`.neg().sum(-1).mean()`), never averaged over `256 × 400` (which dilutes policy gradients by $400\times$ relative to the Value Head).
+5. **Node.js v20 LTS for Native `@tensorflow/tfjs-node` Bindings:**
+   - `@tensorflow/tfjs-node` C++ bindings require the Node v20 LTS V8 ABI (`fnm use v20.20.2`). Pure-JS inference (`src/ai/ConvNetwork.cjs`, `npm test`) runs on any modern Node version (`v18–v25+`).
+
+---
+
+## Dashboard Data Management Workflow
+
+GitHub Pages serves directly from the `main` branch root (`/`):
+- **Game:** `https://augusto-espinel.github.io/Triantica/`
+- **Dashboard:** `https://augusto-espinel.github.io/Triantica/dashboard/`
+- **Training Book SPA:** `https://augusto-espinel.github.io/Triantica/docs/training-book/`
+
+### Adding a New Training Experiment
+
+1. **Run the training experiment:**
    ```bash
-   cd triantica
-   node src/server/train_tfjs.cjs --cycles 20 --games 100 --output dashboard/data/TF-B4_new.json
+   fnm use v20.20.2
+   node src/server/train_tfjs.cjs --cycles 10 --games 100 --architecture conv --mcts-sims 50 --quiescence-mode greedy --output dashboard/data/TF-B16.json
    ```
-
-2. **Update experiments.json** with the new entry:
+2. **Validate JSON integrity:**
    ```bash
-   # Edit dashboard/experiments.json to add:
-   # - id: unique experiment ID
-   # - name: descriptive name with key parameters
-   # - logFile: path to data file (data/XXX.json)
-   # - dataFile: filename only (XXX.json)
-   # - summary: one-line description
-   # - parameters: all training parameters
-   # - result: final metrics
+   jq '.cycles | length' dashboard/data/TF-B16.json
    ```
-
-3. **Verify and clean `dashboard/data/`:**
+3. **Register the run in `dashboard/experiments.json`**, then verify and clean `dashboard/data/`:
    ```bash
    ./scripts/publish-dashboard.sh
    ```
-
-4. **Commit and push to `main` branch:**
+4. **Update the canonical experiment table** in `docs/training-book/09-experiment-reference.md`.
+5. **Commit and push to `main`:**
    ```bash
-   git add dashboard/experiments.json dashboard/data/TF-B4_new.json dashboard/data/TF-B4_new_network.json
-   git commit -m "Add TF-B4 experiment results"
+   git add dashboard/ docs/training-book/09-experiment-reference.md
+   git commit -m "docs(experiments): add TF-B16 telemetry and reference entry"
    git push origin main
    ```
-
-5. **Wait for deployment** (~1-2 minutes):
-   ```bash
-   gh run list --branch main --limit 1
-   ```
-
-6. **Verify with cache-busting:**
-   ```bash
-   curl -sH "Cache-Control: no-cache" \
-     "https://augusto-espinel.github.io/Triantica/dashboard/data/TF-B4_new.json?nc=$(date +%s)" \
-     | jq '.cycles | length'
-   ```
-
-### Critical Mistakes to Avoid
-
-#### ❌ Mistake 1: File Truncation During Write
-**What happened:** Large JSON files got cut off mid-write, leaving invalid JSON.
-
-**Symptom:** `jq` parse errors, dashboard shows fewer experiments than expected.
-
-**Prevention:**
-- Use `jq '.' < file.json` to verify the file is valid JSON after writing
-- Check file size is reasonable (not suspiciously small)
-- Always verify with `jq 'length'` for arrays
-
-#### ❌ Mistake 2: Missing Data Files in `dashboard/data/`
-**What happened:** `dashboard/experiments.json` pointed to a `dataFile`, but that file wasn't committed in `dashboard/data/`.
-
-**Symptom:** Dashboard shows experiment card but plots don't render.
-
-**Prevention:**
-- Run `./scripts/publish-dashboard.sh` to verify every `dataFile` in `dashboard/experiments.json` exists in `dashboard/data/`
-- Verify raw GitHub URL: `https://raw.githubusercontent.com/augusto-espinel/Triantica/main/dashboard/experiments.json`
-- GitHub Pages caches for ~2 minutes; use cache-busting query params to verify
-
-### Dashboard Data Format
-
-Experiment data files (`dashboard/data/XXX.json`) must have this structure:
-
-```json
-{
-  "experimentId": "TF-B1_v3",
-  "startedAt": "2026-10-24T19:30:00Z",
-  "endedAt": "2026-10-24T19:50:00Z",
-  "options": { /* training parameters */ },
-  "cycles": [
-    {
-      "cycle": 1,
-      "selfPlay": {
-        "gamesPlayed": 100,
-        "opponentTypeCounts": { "network": 70, "random": 30 },
-        "winsByOpponent": { "network": {"1": 35}, "random": {"1": 15} },
-        "scoresByOpponent": {
-          "network": { "p1": {"median": 25, "max": 80}, "p2": {...} },
-          "random": { ... }
-        }
-      },
-      "evaluation": {
-        "vsRandom": { "aiWinRate": 42, "aiScores": [...], "opponentScores": [...] },
-        "vsHeuristic": { "aiWinRate": 0, "aiScores": [...], "opponentScores": [...] }
-      },
-      "training": {
-        "initialError": 0.012,
-        "finalError": 0.008,
-        "iterations": 10
-      }
-    },
-    // ... more cycles
-  ],
-  "finalResult": {
-    "vsRandom": 37,
-    "vsHeuristic": 0
-  }
-}
-```
-
----
-
-## Training Book Updates
-
-### Purpose
-
-`docs/TRAINING_BOOK.md` serves as the **comprehensive RL learning guide** for non-ML engineers. It must stay current with experimental findings.
-
-### When to Update
-
-Update the training book when:
-
-1. **New experiment reveals a finding** — positive or negative results
-2. **Parameter tuning shows clear patterns** — learning rate, batch size, iterations
-3. **Bug fixes change interpretation** — role alternation, gradient isolation
-4. **Architecture changes planned** — Value Head, MCTS, Conv layers
-5. **New heuristics discovered** — opening moves, territory control
-
-### How to Update
-
-1. **Add experiment results** to the relevant section:
-   ```markdown
-   #### TF-B4: Mixed Opponents with Value Head (2026-10-25)
-   
-   | Metric | Cycle 1 | Cycle 10 | Cycle 20 |
-   |--------|---------|----------|----------|
-   | vs Random | 40% | 52% | 48% |
-   | vs Heuristic | 0% | 0% | 0% |
-   | Training Error | 0.012 | 0.005 | 0.008 |
-   
-   **Key Finding:** Value Head alone doesn't break the heuristic wall.
-   ```
-
-2. **Update the Key Takeaways** section with lessons learned
-
-3. **Add to the Bug Reports** section if a bug was discovered:
-   ```markdown
-   ### Bug: Heuristic Player Number Hardcoded
-   
-   **Discovered:** 2026-10-24 in TF-B2
-   **Symptom:** Both AI and Heuristic thought they were P2
-   **Root Cause:** `heuristicEvalP2` hardcoded player number
-   **Fix:** Pass player number to HeuristicPlayer constructor
-   ```
-
-4. **Update parameter analysis** if new insights emerged:
-   ```markdown
-   #### Learning Rate (LR)
-   
-   **Updated insight:** After TF-B4, we found that LR=0.01 with momentum=0.9
-   outperforms LR=0.05 by 15% in final win rate.
-   ```
-
-5. **Commit with descriptive message:**
-   ```bash
-   git add docs/TRAINING_BOOK.md
-   git commit -m "Update TRAINING_BOOK: TF-B4 results, Value Head analysis"
-   git push origin main
-   ```
-
-### Quality Checklist
-
-Before committing training book updates, verify:
-
-- [ ] All experiment IDs match the actual data files
-- [ ] Numerical results match the JSON data files
-- [ ] Bug descriptions include: symptom, root cause, fix
-- [ ] Parameter explanations are accessible to non-ML readers
-- [ ] Diagrams render correctly (ASCII art in code blocks)
-- [ ] Links to external resources are valid
-
----
-
-## Quick Reference: Experiment Workflow
-
-```bash
-# 1. Run training experiment
-cd triantica
-node src/server/train_tfjs.cjs --cycles 20 --games 100 --output dashboard/data/TF-B4.json
-
-# 2. Verify output is valid
-jq '.cycles | length' dashboard/data/TF-B4.json  # Should be 20
-jq '.cycles[0].evaluation.vsRandom.aiWinRate' dashboard/data/TF-B4.json
-
-# 3. Update experiments.json
-# (manual edit or script)
-
-# 4. Verify experiments.json and dashboard/data/
-jq 'length' dashboard/experiments.json
-./scripts/publish-dashboard.sh
-
-# 5. Commit and push to main (GitHub Pages deploys directly from main /)
-git add dashboard/experiments.json dashboard/data/TF-B4.json dashboard/data/TF-B4_network.json
-git commit -m "Add TF-B4: Mixed opponents with gradient isolation"
-git push origin main
-
-# 6. Wait for deployment (~1-2 min)
-gh run list --branch main --limit 1
-
-# 7. Verify deployment
-curl -sH "Cache-Control: no-cache" \
-  "https://augusto-espinel.github.io/Triantica/dashboard/data/TF-B4.json?nc=$(date +%s)" \
-  | jq '.cycles | length'
-
-# 8. Update TRAINING_BOOK.md with findings
-# (manual edit)
-
-# 10. Commit training book update
-git add docs/TRAINING_BOOK.md
-git commit -m "Update TRAINING_BOOK: TF-B4 results and analysis"
-git push origin main
-```

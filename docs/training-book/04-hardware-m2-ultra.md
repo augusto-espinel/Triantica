@@ -4,6 +4,13 @@
 
 ## 4. Hardware: Mac Studio M2 Ultra & Matrix Sizing Deep Dive {#4-hardware}
 
+> **Hardware & Framework Portability Note (For Contributors & Forks):**  
+> This chapter analyzes the exact matrix dimensions (`im2col` GEMM), memory bandwidth, and wall-clock time budgets measured on the project's reference workstation—an **Apple Silicon unified-memory machine (Mac Studio M2 Ultra / MacBook Pro Max/Ultra)** running **`@tensorflow/tfjs-node`**.  
+> However, **neither the neural architecture nor the MCTS algorithm is locked to Apple Silicon or TensorFlow.js**:
+> - **Linux / Windows (NVIDIA CUDA or x86_64 CPU):** `src/server/train_tfjs.cjs` runs out of the box with `@tensorflow/tfjs-node` (CPU) or `@tensorflow/tfjs-node-gpu` (CUDA). On discrete PCIe GPUs, simply increase `--mcts-batch-size` from `8` to `16` or `32` to amortize PCIe bus transfer latency.
+> - **Zero-Dependency Pure JavaScript (`src/ai/ConvNetwork.cjs`):** Implements the complete `10×10×18` circular-padded ConvNet and Tactical Safety Filter in pure JS without native C++ bindings.
+> - **Python (PyTorch / JAX):** The canonical `10×10×18` states, `400`-dim MCTS policy targets, and scalar value targets exported in `dashboard/data/*.json` and `HumanGameLogger` can be loaded directly into PyTorch or JAX.
+
 ### The Unified Memory Advantage
 
 In traditional x86 workstations with a discrete PCIe GPU, every mini-batch or tree-search leaf evaluation must cross the PCIe bus (`32–64 GB/s`), serializing JavaScript/CPU arrays in system RAM and copying them into discrete GPU VRAM. On the **Mac Studio M2 Ultra**, the 24-core CPU and 60/76-core Metal GPU share a single **Unified Memory Fabric (`800 GB/s` bandwidth, up to `192 GB` shared pool)**—allowing the `500,000`-state Experience Replay Buffer and batched MCTS leaf tensors to reside in the exact same physical memory pool with zero PCIe copy stalls:
@@ -39,7 +46,7 @@ In traditional x86 workstations with a discrete PCIe GPU, every mini-batch or tr
 **Why Unified Memory is a Game-Changer for AlphaZero-Style MCTS:**
 In standard supervised deep learning, large batches sit on the GPU while the CPU stays idle. In **MCTS Self-Play RL**, execution alternates thousands of times per game between:
 1. **CPU-bound Tree Traversal & Board Simulation** in the core rules engine (`src/core/GridManager.js`: `clone()`, `placeTriangle()`, `claimEnclosedTriangles()`).
-2. **GPU/AMX-bound Neural Network Inference** in the convolutional Actor-Critic model (`src/server/ConvNetwork.cjs`: `batchPredict()` on $B=8$ MCTS leaves).
+2. **GPU/AMX-bound Neural Network Inference** in the convolutional Actor-Critic model (`src/ai/ConvNetwork.cjs`: `batchPredict()` on $B=8$ MCTS leaves).
 3. **GPU/AMX-bound Mini-Batch Backpropagation** (`trainBatchWithIsolation()` on $B=256$ replay samples).
 
 On discrete PCIe GPUs, copying small MCTS leaf batches ($B=8$) back and forth across PCIe introduces latency that dwarfs the matrix multiplication itself. On the **Mac Studio M2 Ultra** (800 GB/s memory bandwidth), CPU arrays (`Float32Array`) and TensorFlow C++/Metal tensors share physical memory pages, eliminating bus stalls.
@@ -48,7 +55,7 @@ On discrete PCIe GPUs, copying small MCTS leaf batches ($B=8$) back and forth ac
 
 ### How Matrix & Tensor Sizes Come About at Every Step
 
-Every layer in the convolutional Actor-Critic network (`src/server/ConvNetwork.cjs`) transforms a 4D spatial tensor or 2D flattened matrix. Understanding **where each dimension comes from** and **how `im2col` (Image-to-Column) turns 2D convolutions into dense Matrix Multiplications (`GEMM`)** explains both the network's representational power and its hardware efficiency on the M2 Ultra.
+Every layer in the convolutional Actor-Critic network (`src/ai/ConvNetwork.cjs` and `TFConvNetwork` in `src/server/train_tfjs.cjs`) transforms a 4D spatial tensor or 2D flattened matrix. Understanding **where each dimension comes from** and **how `im2col` (Image-to-Column) turns 2D convolutions into dense Matrix Multiplications (`GEMM`)** explains both the network's representational power and its hardware efficiency on unified memory.
 
 <details>
 <summary>📐 Diagram: END-TO-END TENSOR & MATRIX PIPELINE (Batch Size B = 256) (click to expand ASCII)</summary>

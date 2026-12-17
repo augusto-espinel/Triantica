@@ -3,112 +3,69 @@
 ## Game Rules Summary
 
 ### Setup
-- 10×10 grid (100 cells)
-- 2 players (or 1 player vs AI)
-- Each cell can hold 2 triangles (one per diagonal)
+- **Board:** $10 \times 10$ periodic toroidal grid (`100` cells, `400` total triangle action slots).
+- **Players:** 2 players (**Player 1: Red / Ares**, **Player 2: Blue / Tron**).
+- **Cell Capacity:** Each cell can hold up to **2 non-overlapping triangles** sharing the same diagonal (`Group 0` `╱`: rotations `0` and `2`; `Group 1` `╲`: rotations `1` and `3`).
 
 ### Turn Sequence
-1. Rotate your triangle (optional)
-2. Place on valid empty slot
-3. Claim any enclosed triangles
-4. If you claimed, take another turn
+1. Rotate your triangle preview (`0°`, `90°`, `180°`, `270°`).
+2. Place on any valid empty slot.
+3. Automatically claim any newly **enclosed** empty triangle slots (`claimEnclosedTriangles`).
+4. **Bonus Turn Rule:** If your move encloses $\ge 1$ triangle (`claimed > 0`), you earn an **immediate extra turn** (`nextPlayer === currentPlayer`).
 
 ### Placement Rules
 | Rule | Details |
-|------|---------|
-| First move | Anywhere on empty board |
-| Subsequent | Must touch corner with existing piece |
-| No overlap | Can't place same diagonal orientation |
-| Wrap-around | Board edges connect (torus topology) |
+| :--- | :--- |
+| **First Move** | Anywhere on the empty board. |
+| **Subsequent Moves** | Must share at least one vertex (corner) with any existing triangle on the board (`hasCorner`). |
+| **No Diagonal Overlap** | A second triangle in the same cell must share the existing triangle's diagonal (`rot0 ↔ rot2` or `rot1 ↔ rot3`). Crossing diagonals overlaps by 50% and is illegal. |
+| **Toroidal Topology ($T^2$)** | On `main` (`TF-B15`), both corner placement and orthogonal edge enclosure wrap seamlessly modulo 10 across all four borders (`100` unique vertices, each shared by `12` triangle slots). *(Note: The `2d-variant` branch preserves the `v1.0.0-2d` hybrid ruleset where enclosures wrap toroidally while corner placement is bounded to planar borders.)* |
 
-### Enclosure
-A triangle slot is **enclosed** when surrounded on all three sides:
-- Example: If cell has a ╱ triangle, the ╲ slot is enclosed when:
-  - Top neighbor has ╲ or ╱ (blocking top edge)
-  - Left neighbor has ╲ or ╱ (blocking left edge)  
-  - The ╱ in same cell (blocking diagonal)
-
-### Winning
-Game ends when grid is full (200 triangles).  
-**Winner**: Player with largest contiguous cluster.
+### Enclosure & Contiguous Clusters
+- **Enclosure:** Empty triangle slots are claimed when a contiguous region of empty slots is completely surrounded along all three triangle edges (`isTriangleEnclosed` flood-fill across orthogonal cell boundaries and same-cell diagonals).
+- **Contiguous Cluster:** Two triangles belong to the same cluster if they belong to the same player and share a full edge (either across an orthogonal cell boundary or across the shared diagonal inside the same cell).
+- **Winning Condition:** The game ends when all `200` triangle slots (`2` per cell $\times$ `100` cells) are filled. The player with the **largest single contiguous cluster** wins.
 
 ---
 
-## Controls
+## Viewport & Game Controls
 
 | Input | Action |
-|-------|--------|
-| Click on empty slot | Place triangle |
-| Mouse wheel / R key | Rotate preview |
-| Space | Rotate preview |
-| Game mode buttons | Switch modes (HvH, HvAI, AvA) |
+| :--- | :--- |
+| **Click / Tap** | Place triangle (or position preview on mobile touchscreens) |
+| **Mouse Wheel / `R` / `Space`** | Rotate triangle preview (`0° → 90° → 180° → 270°`) |
+| **Drag Board (`> 8px`)** | Smoothly pan the periodic $10 \times 10$ toroidal surface ($T^2$) in any direction |
+| **Pinch / Scroll (`Ctrl`)** | Zoom between `1.0×` ($10\times 10$ full torus) and `2.5×` ($4\times 4$ tactical view) |
+| **`◈ TILT` Pill** | Toggle between **2.5D Tilted Tabletop Slab** and **2D Flat Projection** |
+| **`⟳ WRAP` Pill** | Toggle between **Mode A (Strict $10\times 10$ Zero-Duplication Stencil)** and **Mode B ($12\times 12$ Ghost Ring)** |
+| **`⌖ CENTER` Pill** | Smoothly reset toroidal pan offset $(\Delta u, \Delta v) \to (0, 0)$ and zoom |
+| **`📤` Export Button** | Download completed `HvAI` match telemetry (`triantica_human_games_YYYY-MM-DD.json`) and flush the buffer |
 
 ---
 
 ## Triangle Orientations
 
 ```
-Rotation 0 (0°):    Rotation 1 (90°):
-  ┌───┐               ┌───┐
-  │  /│               │\  │
-  │ / │               │ \ │
-  │/  │               │  \│
-  └───┘               └───┘
-
-Rotation 2 (270°):  Rotation 3 (180°):
-  ┌───┐               ┌───┐
-  │  \│               │/  │
-  │ \ │               │ \ │
-  │\  │               │  /│
-  └───┘               └───┘
+Group 0 (╱ Slash Diagonal):             Group 1 (╲ Backslash Diagonal):
+Rotation 0 (0°):    Rotation 2 (180°):  Rotation 1 (90°):   Rotation 3 (270°):
+  ┌───┐               ┌───┐               ┌───┐               ┌───┐
+  │▲ /│               │  /│               │\ ▲│               │\  │
+  │ / │               │ / │               │ \ │               │ \ │
+  │/  │               │/ ▼│               │  \│               │▼ \│
+  └───┘               └───┘               └───┘               └───┘
+ (Top-Left)         (Bottom-Right)       (Top-Right)        (Bottom-Left)
 ```
 
 ---
 
-## Cluster Definition
+## AI Difficulty Levels (`Human vs. AI`)
 
-Two triangles are **connected** if they:
-1. Belong to the same player
-2. Share a full edge (not just a corner)
+All three browser difficulty tiers use the production `TF-B15` Dual-Head Toroidal `ConvNetwork` (`trainedAI_network.json`, `148,404` parameters):
 
-Cluster size = count of connected triangles.
+| Level | Policy Selection | Tactical Safety Filter (`topK = 12`) | Benchmark vs. `HeuristicPlayer` |
+| :--- | :--- | :--- | :--- |
+| **Easy** | `35%` random exploration + `65%` 1-ply ConvNet policy | Disabled (`false`) | Casual / introductory play |
+| **Medium** | `100%` raw 1-ply ConvNet policy (`exploration = 0`) | Disabled (`false`) | **`99.0%` Peak (`95.9%` Avg)** |
+| **Hard** | `100%` 1-ply ConvNet policy (`exploration = 0`) | **Enabled (`true`, $O(1)$ 1-ply hole check)** | **`100.0%` (`1,000W / 0L / 0D`)** |
 
----
-
-## AI Difficulty Levels
-
-| Level | Network Size | Behavior |
-|-------|--------------|----------|
-| Easy | 401→100→400 | Simpler patterns, more random |
-| Medium | 401→200→400 | Balanced play |
-| Hard | 401→267→160→400 | Deeper strategy |
-
----
-
-## Scoring Examples
-
-### Enclosure Bonus
-```
-Before:          After:
-  A   B            A   B
- ┌───┬───┐        ┌───┬───┐
- │\  │  /│        │\A │A/│  ← Player A claims
- │ \ │ / │        │ \ │ / │
- │  \│/  │        │A \│/A │
- └───┴───┘        └───┴───┘
-```
-
-### Cluster Growth
-```
-Connected cluster of 7:
-  ┌───┬───┬───┐
-  │\A │A/ │\A │
-  │ \ │ / │ \ │
-  │A \│/A │A \│
-  └───┴───┴───┘
-  ┌───┬───┐
-  │\A │A/ │
-  │ \ │ / │
-  │A \│/A │
-  └───┴───┘
-```
+*(For full benchmark details across all experiments, see [`docs/training-book/09-experiment-reference.md`](./training-book/09-experiment-reference.md).)*

@@ -1,671 +1,144 @@
 # AI Architecture Technical Reference
 
-**Version:** 2.1  
-**Last Updated:** 2026-10-25  
-**Status:** MCTS value perspective bug fixed
+**Version:** 4.0 (Phase 3 Full $T^2$ Toroidal ConvNet + Quiescence MCTS + Tactical Safety Filter)  
+**Last Updated:** 2026-12-17  
+**Production Status:** ✅ `TF-B15` Champion Deployed (`trainedAI_network.json`) — `99.0%` Peak (`95.9%` 10-Cycle Avg) Raw 1-Ply Policy vs. `HeuristicPlayer`, **`100.0%` (`1,000W / 0L / 0D` across all 10 cycles) with Tactical Safety Filter**, and `100.0%` vs. `RandomPlayer`.  
+**Canonical Experiment Reference:** For complete benchmark tables across all architectural stages (`exp1` through `TF-B15`), see **[`docs/training-book/09-experiment-reference.md`](./training-book/09-experiment-reference.md)** and the **[Live Telemetry Dashboard](https://augusto-espinel.github.io/Triantica/dashboard/)** (`dashboard/experiments.json`).
 
 ---
 
-## Neural Network Specification
+## 1. Production Architecture: Dual-Head Toroidal Convolutional Actor-Critic (`TFConvNetwork` / `ConvNetwork`)
 
-### Architecture Overview
+To capture spatial adjacency, multi-cell enclosure cavities, and exact translation equivariance across the periodic $10 \times 10$ flat torus ($T^2$), Triantica's production AI (`src/server/train_tfjs.cjs`, `src/ai/ConvNetwork.cjs`, and `BrowserConvNetwork` in `AIPlayer.js`) uses an AlphaZero-style **Dual-Head Convolutional Actor-Critic** architecture (`148,404` `float32` parameters, `~594 KB`).
+
+### 1.1 Network Topology & Tensor Pipeline
 
 ```
-Input Layer:     401 neurons (flattened state + player flag)
-Hidden Layers:   Configurable by difficulty
-Output Layer:    400 neurons (move confidence scores)
-Activation:      Sigmoid (all layers)
-Framework:       TensorFlow.js + Metal GPU (Node v20 LTS)
+┌──────────────────────────────────────────────────────────────────────────────┐
+│           DUAL-HEAD TOROIDAL CONVNET PIPELINE (Batch Size B)                 │
+├──────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  [Input: Canonical 10×10×18 One-Hot Slot Tensor]                             │
+│   Shape: [B, 10, 10, 18]  (10×10 cells × 2 slots/cell × 9 states/slot)       │
+│         │                                                                    │
+│         ▼  ToroidalPad2D(1) [B,12,12,18] → 3×3 Conv2D(32, valid) + BN + ReLU │
+│  [Conv Block 1 — Local Edge & Diagonal Detector]                             │
+│   Output Shape: [B, 10, 10, 32]  (5,344 params)                              │
+│         │                                                                    │
+│         ▼  ToroidalPad2D(1) [B,12,12,32] → 3×3 Conv2D(64, valid) + BN + ReLU │
+│  [Conv Block 2 — Multi-Cell Corner & Wedge Detector]                         │
+│   Output Shape: [B, 10, 10, 64]  (18,752 params)                             │
+│         │                                                                    │
+│         ▼  ToroidalPad2D(1) [B,12,12,64] → 3×3 Conv2D(64, valid) + BN + ReLU │
+│  [Conv Block 3 — 7×7 Receptive Field Enclosure Detector]                     │
+│   Output Shape: [B, 10, 10, 64]  (37,184 params)                             │
+│         │                                                                    │
+│         ├───────────────────────────────────────┐                            │
+│         ▼                                       ▼                            │
+│  [POLICY HEAD ("Where to Play")]         [VALUE HEAD ("Who Is Winning")]     │
+│   1×1 Conv2D (2 filters): [B, 10, 10, 2]  1×1 Conv2D (1 filter): [B,10,10,1] │
+│   Flatten:                [B, 200]        Flatten:               [B, 100]    │
+│   Dense (200 → 400):      [B, 400]        Dense 1 (100 → 64):    [B, 64] ReLU│
+│   Activation:             Sigmoid ∈ (0,1) Dense 2 (64 → 1):      [B, 1]      │
+│   (400 actions = 10×10 × 4 rotations)     Activation:            tanh ∈ [-1,1]│
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Difficulty Configurations
+For the complete `im2col` General Matrix Multiplication (`GEMM`) derivation and per-layer FLOP breakdown, see **[Chapter 4 of the Training Book (`docs/training-book/04-hardware-m2-ultra.md`)](./training-book/04-hardware-m2-ultra.md)**.
 
-| Difficulty | Hidden Layers | Total Weights | Approx Size |
-|------------|---------------|---------------|-------------|
-| Easy       | [100]         | 401×100 + 100×400 = 80,100 | ~320 KB |
-| Medium     | [200]         | 401×200 + 200×400 = 160,200 | ~640 KB |
-| Hard       | [267, 160]    | 401×267 + 267×160 + 160×400 = 160,667 | ~640 KB |
+### 1.2 Canonical `10×10×18` Player-Relative Slot Encoding (`GridManager.getCanonicalState`)
 
-### Framework: TensorFlow.js
+Every cell $(x, y) \in \{0\dots 9\}^2$ on the Triantica board can hold up to **2 non-overlapping triangles** that share the same diagonal (`Group 0` `╱`: rotations `0` and `2`; `Group 1` `╲`: rotations `1` and `3`).
 
-The training pipeline uses **TensorFlow.js with native Metal GPU acceleration** on macOS.
-This replaces the original brain.js implementation, which lacked:
-- Multi-head outputs (Policy + Value)
-- Custom loss functions (MSE was hard-coded)
-- Residual connections
-- Convolutional layers
-- GPU acceleration
+To ensure the encoding is **100% order-independent** (canonical regardless of which triangle in a cell was placed first) and **collision-free** when a cell contains two triangles along the same diagonal, `grid.getCanonicalState(forPlayer)` (`src/core/GridManager.js`) partitions each cell into two 9-channel one-hot slots based on rotation index:
+- **Slot 0 (Channels `0–8`):** Holds the triangle with `rotation < 2` (`rot ∈ {0, 1}`), or marks `Channel 0 = 1` if empty.
+  - `Ch 0`: Slot 0 is empty
+  - `Ch 1–4`: Active player (`forPlayer`) owns a triangle at rotation `0, 1, 2, 3`
+  - `Ch 5–8`: Opponent owns a triangle at rotation `0, 1, 2, 3`
+- **Slot 1 (Channels `9–17`):** Holds the complementary triangle with `rotation >= 2` (`rot ∈ {2, 3}`), or marks `Channel 9 = 1` if empty.
+  - `Ch 9`: Slot 1 is empty
+  - `Ch 10–13`: Active player (`forPlayer`) owns a triangle at rotation `0, 1, 2, 3`
+  - `Ch 14–17`: Opponent owns a triangle at rotation `0, 1, 2, 3`
 
-**Migration verified:** TF.js sigmoid network with identical architecture reproduces
-brain.js behavior. Weight format conversion confirmed correct. Training speed is
-~100x faster with Metal GPU on M2 Ultra.
+Because a valid cell can contain at most one triangle from `{0, 1}` and at most one complementary triangle from `{2, 3}`, both triangles in a full cell are always visible to the ConvNet without collision.
 
-**Environment requirements:**
-- **Node v20.20.2 LTS** (Node v25 breaks tfjs-node native bindings)
-- `@tensorflow/tfjs-node` with Metal GPU support
-- Managed via `fnm` for version switching
+### 1.3 Differentiable Toroidal Circular Padding (`ToroidalPad2D`)
+
+On a periodic $10 \times 10$ torus ($T^2$), Row `0` is adjacent to Row `9` and Column `0` is adjacent to Column `9`. Standard zero-padding (`padding: 'same'`) surrounds the grid with zeros, blinding $3 \times 3$ filters to enclosures that straddle the border seam.
+
+Both the training pipeline (`ToroidalPad2D` in `src/server/train_tfjs.cjs` and `BrowserConvNetwork` in `AIPlayer.js`) and the pure-JS inference engine (`src/ai/ConvNetwork.cjs`) wrap the last $p=1$ row/column to the top/left and the first $p=1$ row/column to the bottom/right (`[B, 10, 10, C] → [B, 12, 12, C]`) prior to each `3×3` `valid` convolution, achieving exact 2D periodic translation equivariance (`max abs diff < 6e-8` across shifted board states).
+
+### 1.4 Loss Function: Masked Action Cross-Entropy Sum + Value MSE
+
+During backpropagation (`TFConvNetwork.trainBatchWithIsolation` in `src/server/train_tfjs.cjs`), the network minimizes a combined Policy + Value objective:
+
+$$\mathcal{L}(\theta) = \mathcal{L}_{\text{policy}}(\theta) + c_v \mathcal{L}_{\text{value}}(\theta)$$
+
+1. **Action-Summed Policy Cross-Entropy ($\mathcal{L}_{\text{policy}}$):**
+   - When trained with MCTS (`mctsSims > 0`), the policy target $\pi(a)$ is the normalized root visit-count distribution across all 400 actions ($\sum_{a=0}^{399} \pi(a) = 1$).
+   - Crucially, binary cross-entropy is **summed across the 400 action dimensions and averaged across the mini-batch $B$** (`.neg().sum(-1).mean()`), rather than averaged across `B × 400`. Averaging across `B × 400` dilutes policy gradients by a factor of $400\times$ relative to the scalar Value Head (see Bug #11 in [`docs/training-book/07-critical-bugs-and-audits.md`](./training-book/07-critical-bugs-and-audits.md)).
+2. **Value Mean-Squared Error ($\mathcal{L}_{\text{value}}$):**
+   - Trains the `tanh` Value Head $V_\theta(s) \in [-1, +1]$ against the true game outcome $z \in \{-1, 0, +1\}$ from the active player's perspective at state $s$.
 
 ---
 
-## Input Encoding
+## 2. Search & Tactical Inference: Quiescence MCTS + Inference-Time Safety Filter
 
-### State Vector Construction
+### 2.1 Batched PUCT Monte Carlo Tree Search (`src/server/MCTS.cjs`)
 
-```javascript
-// Pseudocode for state representation
-const state = [];
+During self-play training, `MCTS.cjs` builds a lookahead search tree of `50` simulations per move using the AlphaZero PUCT selection formula:
 
-for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-        const cell = grid[y][x];
-        const t1 = cell.triangles[0];  // First triangle (if any)
-        const t2 = cell.triangles[1];  // Second triangle (if any)
-        
-        // Encode player ownership
-        state.push(normalizePlayer(t1?.player));    // 1=AI, -1=opponent, 0=empty
-        state.push(normalizeRotation(t1?.rotation)); // 0.0-0.75 or -1
-        
-        state.push(normalizePlayer(t2?.player));
-        state.push(normalizeRotation(t2?.rotation));
-    }
-}
+$$\text{PUCT}(s, a) = Q(s, a) + c_{\text{puct}} \cdot P(s, a) \frac{\sqrt{N(s)}}{1 + N(s, a)}$$
 
-// Add current player context
-state.push(currentPlayer === aiPlayerNumber ? 1 : -1);
-```
+- **Exact Rules Execution (`grid.executeMove`):** Every node expansion (`MCTSNode.expand`) executes `grid.executeMove(x, y, rotation, player)`, which places the triangle, claims any enclosed slots (`claimEnclosedTriangles`), awards extra turns (`claimed > 0`), and determines `nextPlayer`.
+- **Root-Perspective Value Backpropagation:** Because `TFConvNetwork` evaluates leaf states from `leaf.player`'s perspective, backpropagation negates the value (`leaf.player === rootPlayer ? v : -v`) whenever the leaf turn belongs to the opponent.
+- **Virtual-Loss Batched Evaluation (`mctsBatchSize = 8`):** Collects 8 distinct leaf nodes per forward pass using virtual loss so the ConvNet evaluates `[8, 10, 10, 18]` batches in parallel.
 
-### Encoding Functions
+### 2.2 Quiescence MCTS for Enclosure-Aware Search (`src/server/QuiescenceMCTS.cjs`)
 
-```javascript
-normalizePlayer(p) {
-    if (!p) return 0;
-    return p === this.playerNumber ? 1 : -1;
-}
+Standard 50-simulation MCTS suffers from **Horizon Blindness** at non-quiet leaf states: if a leaf move (`claimed === 0`) passes the turn while leaving a 3-sided cavity on the board, the raw neural Value Head evaluates the static pre-cascade board before the opponent can trigger a multi-turn enclosure cascade.
 
-normalizeRotation(r) {
-    if (r === undefined || r === -1) return -1;
-    return r / 4.0;  // Maps {0,1,2,3} → {0.0, 0.25, 0.5, 0.75}
-}
-```
+`QuiescenceMCTS.cjs` resolves this without altering the 2-head network architecture:
+1. **True-State Leaf Expansion + Post-Cascade Quiescence Evaluation:** Leaves are expanded using priors from `leaf.grid`, while a deterministic greedy rollout (`_runQuiescenceRollout`, depth $\le 5$) plays out any immediate forced enclosure cascades using an $O(1)$ local 5-cell neighborhood detector (`countWouldBeEnclosed`). The Value Head evaluates the resulting **quiescent** board state, adjusted by `+claimed × enclosureBonusWeight` (`0.15`) and `-opponentClaimed × riskPenaltyWeight` (`0.25`).
+2. **Root Prior & Target Risk Shaping:** At the root node, enclosing moves (`claimed > 0`, which retain the turn and therefore carry zero opponent risk) receive an explicit bonus, while non-enclosing moves (`claimed === 0`) that leave opponent enclosure cavities are penalized in both UCT priors and stored replay policy targets.
 
-### Input Vector Layout
+See **[`docs/QUIESCENCE_MCTS.md`](./QUIESCENCE_MCTS.md)** and **[Chapter 11E (`docs/training-book/11e-quiescence-mcts-and-torus-mastery.md`)](./training-book/11e-quiescence-mcts-and-torus-mastery.md)** for full mathematical details.
 
-```
-Index 0-3:     Cell (0,0) - [P1, R1, P2, R2]
-Index 4-7:     Cell (1,0) - [P1, R1, P2, R2]
-...
-Index 396-399: Cell (9,9) - [P1, R1, P2, R2]
-Index 400:     Current player flag
-```
+### 2.3 Inference-Time Tactical Safety Filter (`ConvNetwork.predictMove`)
+
+During fast 1-ply browser play and headless evaluation (`0` MCTS simulations), `ConvNetwork.predictMove` (`src/ai/ConvNetwork.cjs` and `AIPlayer.js`) optionally applies an $O(1)$ **Tactical Safety Filter** across the top $K = 12$ policy candidates (`< 0.4 ms` total per move):
+- Checks whether candidate move $a_i$ immediately claims enclosed triangles (`countWouldBeEnclosed > 0`, granting an extra turn and `+0.25` score bonus per claim).
+- If `claimed === 0` (turn passes to opponent), scans the local $5 \times 5$ toroidal neighborhood (`evaluateOpponentReplyRisk`) to count how many triangles the opponent could immediately enclose on their next ply, penalizing blunder moves by `-0.35` per exposed enclosure.
+
+### 2.4 Browser AI Difficulty Tiers (`AIPlayer.js` & `game.js`)
+
+In the playable web/PWA game, all three difficulty levels run the champion `TF-B15` `ConvNetwork` (`trainedAI_network.json`) with distinct inference configurations:
+
+| Difficulty Tier | Exploration Rate | Inference Policy | Tactical Safety Filter (`topK=12`) | Benchmark vs. `HeuristicPlayer` |
+| :--- | :---: | :--- | :---: | :---: |
+| **Easy** | `35%` random | `65%` 1-ply ConvNet policy | Disabled (`false`) | Casual / introductory play |
+| **Medium** | `0%` (greedy) | `100%` raw 1-ply ConvNet policy | Disabled (`false`) | **`99.0%` Peak (`95.9%` Avg)** |
+| **Hard** | `0%` (greedy) | `100%` 1-ply ConvNet policy | **Enabled (`true`)** | **`100.0%` (`1,000W / 0L / 0D`)** |
 
 ---
 
-## Output Encoding
+## 3. Legacy Architecture (`--architecture dense` / `brain.js` Compatibility)
 
-### Output Vector Interpretation
+For historical reproducibility (`exp1–exp22`, `TF-B1–TF-B4`) and lightweight fallback, the codebase retains support for the original 1-ply feedforward MLP (`TFNeuralNetwork` in `src/server/train_tfjs.cjs` and `brain.NeuralNetwork` in `AIPlayer.js`):
 
-```javascript
-// Output index → move mapping
-const i = outputIndex;
-const rotation = i % 4;           // 0-3
-const cellIndex = Math.floor(i / 4);
-const x = cellIndex % cols;        // 0-9
-const y = Math.floor(cellIndex / cols); // 0-9
-```
-
-### Output Value Semantics
-
-| Value | Meaning |
-|-------|---------|
-| ~0.01 | Invalid move (default for illegal positions) |
-| ~0.50 | Neutral expected value |
-| ~0.99 | Highly confident good move |
-
-### Move Selection Process
-
-```javascript
-predictMove() {
-    // Epsilon-greedy: 10% exploration
-    if (Math.random() < explorationFactor) {
-        return getRandomValidMove();
-    }
-    
-    // Get network output
-    const output = network.run(state);
-    
-    // Sort all moves by confidence
-    const moves = output.map((score, i) => ({
-        ...indexToMove(i),
-        score
-    })).sort((a, b) => b.score - a.score);
-    
-    // Return highest-scoring valid move
-    for (const move of moves) {
-        if (isValidMove(move)) return move;
-    }
-    
-    // Fallback
-    return getRandomValidMove();
-}
-```
+- **Input (`401` floats):** Flattened $10 \times 10 \times 4$ grid representation (`[P1, R1, P2, R2]` per cell, with rotation normalized as `r / 4.0`) + `1` active-player flag.
+- **Hidden Layers:** `[200]` (`Medium` default; `[100]` Easy, `[267, 160]` Hard in legacy `brain.js` mode).
+- **Output (`400` floats):** Sigmoid score in `(0, 1)` for each `(y * 10 + x) * 4 + rotation` action index, trained via isolated-action MSE against immediate cluster/enclosure rewards plus terminal win/loss outcome (`±1.0`).
 
 ---
 
-## Reward Calculation
-
-### Immediate Reward Components
-
-The AI evaluates every legal move by simulating it on a temporary board:
-
-```javascript
-calculateImmediateRewardVector(state, player) {
-    const output = new Array(400).fill(0.01);  // Default: invalid
-    
-    for (each cell position) {
-        for (each rotation 0-3) {
-            if (isLegalMove(x, y, rotation)) {
-                // Create temporary board
-                const tempGrid = clone(currentGrid);
-                
-                // Simulate placement
-                tempGrid.placeTriangle(x, y, rotation, player);
-                const claims = tempGrid.claimEnclosedTriangles();
-                
-                // Calculate reward
-                const claimReward = claims * 0.3;
-                const clusterReward = tempGrid
-                    .getConnectedClusterSize(x, y, rotation) * 0.1;
-                
-                const totalReward = claimReward + clusterReward;
-                
-                // Scale to [0.01, 0.99]
-                output[index] = scaleReward(totalReward);
-            }
-        }
-    }
-    
-    return output;
-}
-```
-
-### Reward Components Summary
-
-| Component | Type | Factor | Purpose | Default |
-|-----------|------|--------|---------|--------|
-| **Claim bonus** | Immediate | 0.3/triangle | Encourage enclosure creation | ON |
-| **Cluster growth** | Immediate | 0.1/triangle | Encourage cluster building | ON |
-| **Largest lead** | Immediate | 0.2/lead delta | Direct win condition optimization | ON |
-| **Win/loss** | Final outcome | ±1.0 (λ=1) | Credit ALL moves equally | ON |
-| **Cluster contribution** | Final outcome | 0.1/triangle (TD λ=0.9) | Credit moves IN winning cluster | **OFF** |
-
-> ⚠️ **Exp 11 Result:** TD(λ) cluster-contribution reward **degraded performance** (49.2% vs 51-53% baseline). It's now **disabled by default** but configurable.
-
-#### Configurable TD(λ) Cluster Reward
-
-```javascript
-// In AIPlayer constructor:
-this.enableClusterReward = config.enableClusterReward ?? false;  // OFF by default
-this.clusterRewardFactor = config.clusterRewardFactor ?? 0.1;
-this.clusterLambda = config.clusterLambda ?? 0.9;
-this.clusterGamma = config.clusterGamma ?? 0.99;
-```
-
-```bash
-# Enable for future experiments:
-node src/server/train.js --enable-cluster-reward true \
-                          --cluster-reward-factor 0.1 \
-                          --cluster-lambda 0.9
-```
-
-### Reward Scaling
-
-```javascript
-// REALISTIC bounds (Exp 10+ — not theoretical maximums!)
-const maxClaimBonus = 1.5;    // max ~5 claims × 0.3
-const maxClusterBonus = 10.0;  // realistic ~100 triangles × 0.1
-const maxLeadBonus = 4.0;      // realistic ±20 lead delta × 0.2 (Exp 10+)
-const maxImmediateReward = 1.5 + 10.0 + 4.0;  // = 15.5
-const minReward = -5.0;        // realistic worst case
-const rewardRange = maxImmediateReward - minReward;  // = 20.5
-
-scaledReward = (reward - minReward) / rewardRange;
-scaledReward = Math.max(0.01, Math.min(0.99, scaledReward));
-```
-
-> ⚠️ **Critical:** Never use theoretical maximums for normalization. The lead bonus theoretical max is 40 (200×0.2) but realistic max is ~4. Using theoretical values compresses 95% of the output range into unused territory, causing fake convergence.
-
-### Final Outcome Integration (TD(λ) Cluster-Contribution)
-
-After a self-play game completes, training data incorporates **three reward signals**:
-
-| Reward Signal | Propagation | Who Receives It |
-|--------------|-------------|----------------|
-| **Immediate** | Per-move only | The move itself |
-| **Win/loss** | λ=1 — equal to ALL moves | Every move in the game |
-| **Cluster contribution** | TD(λ=0.9) — decays backwards | Only moves that placed triangles IN the final largest cluster |
-
-#### Why TD(λ) for Cluster Contribution?
-
-The win condition is **largest contiguous cluster**. Previously, the network learned to grow *any* cluster, not specifically the one that wins.
-
-With TD(λ), only moves whose triangles are IN the final winning cluster get the cluster bonus. Credit decays going backwards, so **endgame moves get more credit than opening moves**.
-
-#### Implementation
-
-```javascript
-const gamma = 0.99;    // Discount factor
-const lambda = 0.9;    // Eligibility trace decay
-const clusterRewardFactor = 0.1;  // Per-triangle reward
-
-// After game ends, identify triangles in each player's largest cluster
-const p1LargestCluster = gridManager.getLargestContiguousCluster(1);
-const p2LargestCluster = gridManager.getLargestContiguousCluster(2);
-
-// Build lookup sets
-const p1ClusterSet = new Set(p1LargestCluster.map(t => `${t.x},${t.y},${t.rotation}`));
-const p2ClusterSet = new Set(p2LargestCluster.map(t => `${t.x},${t.y},${t.rotation}`));
-
-const p1ClusterBonus = p1LargestCluster.length * clusterRewardFactor;
-const p2ClusterBonus = p2LargestCluster.length * clusterRewardFactor;
-
-// Process trajectory backwards
-let stepsFromEnd = 0;
-
-for (let t = totalMoves - 1; t >= 0; t--) {
-    const step = gameHistory[t];
-    stepsFromEnd = totalMoves - 1 - t;
-    
-    const immediateReward = step.rawImmediateReward;  // Raw (de-normalized)
-    const winReward = winner === step.player ? 1.0 : -1.0;  // λ=1 for all moves
-    
-    // Cluster contribution — only if this move's triangle is in the final largest cluster
-    let clusterReward = 0;
-    const moveKey = `${step.move.x},${step.move.y},${step.move.rotation}`;
-    
-    if (step.player === 1 && p1ClusterSet.has(moveKey)) {
-        const eligibility = Math.pow(gamma * lambda, stepsFromEnd);
-        clusterReward = p1ClusterBonus * eligibility;
-    } else if (step.player === 2 && p2ClusterSet.has(moveKey)) {
-        const eligibility = Math.pow(gamma * lambda, stepsFromEnd);
-        clusterReward = p2ClusterBonus * eligibility;
-    }
-    
-    // Combined: immediate + win/loss (λ=1) + cluster (TD λ=0.9)
-    const combinedReward = immediateReward + winReward + clusterReward;
-    
-    // Normalize to [0.01, 0.99]
-    const scaled = normalize(combinedReward);
-    outputVector[step.actualMoveIndex] = scaled;
-}
-```
-
-#### Credit Assignment Example
-
-Winner's cluster has 45 triangles, game has 150 moves:
-
-| Move | Position | Steps From End | Cluster Credit |
-|------|----------|----------------|----------------|
-| Last (IN cluster) | 149 | 0 | 4.50 × 1.000 = **4.50** |
-| Late (IN cluster) | 140 | 9 | 4.50 × 0.387 = **1.74** |
-| Mid (IN cluster) | 100 | 49 | 4.50 × 0.003 = **0.01** |
-| Early (IN cluster) | 10 | 139 | 4.50 × 0.000 ≈ **0.00** |
-| Any (NOT in cluster) | — | — | **0.00** |
-
-All moves receive **win reward (+1.0)** equally. Only cluster moves get the additional bonus, with later contributions weighted higher.
-
----
-
-## Training Pipeline
-
-### Running Training
-
-```bash
-# Switch to Node v20 (required for tfjs-node Metal GPU)
-fnm use v20.20.2
-
-# Pure network self-play (simplest)
-node src/server/train_tfjs.cjs \
-  --cycles 20 \
-  --games 100 \
-  --output dashboard/data/experiment.json
-
-# Mixed opponents (recommended — curriculum learning)
-node src/server/train_tfjs.cjs \
-  --cycles 20 \
-  --games 100 \
-  --eval-games 100 \
-  --iterations 30 \
-  --learning-rate 0.1 \
-  --exploration 0.3 \
-  --self-play-mode network \
-  --opponent-mix mixed \
-  --network-ratio 0.7 \
-  --random-ratio 0.3 \
-  --audit true \
-  --output dashboard/data/experiment.json
-
-# With cluster reward TD(λ)
-node src/server/train_tfjs.cjs \
-  --cycles 20 \
-  --games 100 \
-  --enable-cluster-reward true \
-  --output dashboard/data/experiment.json
-
-# Continue from existing checkpoint
-node src/server/train_tfjs.cjs \
-  --cycles 10 \
-  --start-from dashboard/data/TF-B10_network.json \
-  --output dashboard/data/continued.json
-```
-
-### CLI Parameters
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `--cycles` | 10 | Number of train-eval cycles |
-| `--games` | 100 | Self-play games per cycle |
-| `--eval-games` | 100 | Evaluation games per cycle |
-| `--iterations` | 30 | Training iterations per cycle |
-| `--learning-rate` | 0.1 | SGD learning rate |
-| `--exploration` | 0.3 | Epsilon-greedy exploration rate |
-| `--self-play-mode` | network | `network` or `random` |
-| `--opponent-mix` | network | `network`, `random`, or `mixed` |
-| `--network-ratio` | 1.0 | Fraction of network opponents (mixed mode) |
-| `--random-ratio` | 0.0 | Fraction of random opponents (mixed mode) |
-| `--enable-cluster-reward` | false | Enable TD(λ) cluster reward |
-| `--audit` | false | Enable game auditing |
-| `--audit-rate` | 0.05 | Fraction of games to audit |
-| `--start-from` | null | Path to checkpoint JSON to resume from |
-| `--output` | dashboard/data/training.json | Output path for training results |
-
-### Why TensorFlow.js on Mac Studio M2 Ultra
-
-The training pipeline is specifically optimized for the **Apple M2 Ultra** chip:
-
-1. **Metal GPU acceleration**: TF.js uses Apple's Metal framework via `@tensorflow/tfjs-node`
-   native bindings, which provides direct GPU compute access. This bypasses CPU
-   entirely for tensor operations, yielding ~100x speedup over brain.js (CPU-only).
-
-2. **Unified Memory Architecture**: The M2 Ultra has up to 192GB of unified memory,
-   meaning the GPU can access training data without CPU↔GPU memory copies. This
-   eliminates the PCIe bus bottleneck that plagues discrete GPU setups.
-
-3. **Performance characteristics** (M2 Ultra, 24-core GPU):
-   - Brain.js (CPU): ~8 minutes per 20-cycle experiment
-   - TF.js (Metal GPU): ~35 minutes per 20-cycle experiment (with 5x more games/eval)
-   - Effective per-game speedup: ~100x
-
-4. **Node v20 LTS requirement**: Node v25's V8 engine breaks tfjs-node native
-   bindings. Use `fnm use v20.20.2` before training.
-
-5. **Export path**: Trained TF.js weights can be exported to brain.js-compatible
-   JSON format for use in the browser game (Phaser client).
-
-### Training Data Output
-
-Each training run produces a JSON file containing:
-
-```json
-{
-  "options": { /* all CLI parameters */ },
-  "cycles": [
-    {
-      "cycle": 1,
-      "selfPlay": {
-        "games": 100,
-        "wins": { "1": 48, "2": 48, "draws": 4 },
-        "winsByOpponent": { "network": {...}, "random": {...} },
-        "opponentTypeCounts": { "network": 70, "random": 30 },
-        "scoresByOpponent": { ... },
-        "openingDiversity": 6.15,  // Shannon entropy of first moves
-        "boardDiversity": 1.95    // Entropy of final board states
-      },
-      "training": {
-        "initialError": 0.014,     // Loss before training on new data
-        "finalError": 0.003,       // Loss after training
-        "errorSnapshots": [...],   // Per-iteration loss curve
-        "iterations": 30,
-        "learningRate": 0.1,
-        "samples": 17000,
-        "timeMs": 5234
-      },
-      "evaluation": {
-        "opponent": "random",
-        "aiWinRate": 50,
-        "games": 100,
-        "timeMs": 842
-      }
-    }
-  ]
-}
-```
-
-### Game Auditing
-
-When `--audit true` is enabled, a sample of games are fully recorded and
-validated against expected invariants:
-- Games must play to completion (~170 moves for a 10×10 grid)
-- Both players must make moves (no zero-move games)
-- Grid must be fully filled at game end
-- Final cluster sizes must be consistent
-
-This feature caught the critical `isValidMove` bug that was silently breaking
-all training runs.
-
----
-
-## Monte Carlo Tree Search (MCTS)
-
-MCTS provides strategic lookahead by simulating game continuations and using the neural network to evaluate positions.
-
-### Algorithm Overview
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                 MCTS Search Loop                             │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│   SELECT: Traverse tree using UCT from root to leaf        │
-│   EXPAND: Add children with NN policy priors               │
-│   EVALUATE: Use value network at leaves                     │
-│   BACKPROP: Update Q and N statistics up to root            │
-│                                                             │
-│   Result: Improved policy from visit counts                │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### UCT Formula
-
-```
-UCT(a) = Q(a)/N(a) + c × P(a) × √(N(parent)) / (1 + N(a))
-         ───────────────   ─────────────────────────────────
-         Exploitation:     Exploration:
-         "What's proven    "What's promising
-                 good?"                but unexplored?"
-```
-
-**Parameters:**
-- `c`: Exploration constant (default 1.5)
-- `P(a)`: Policy prior from neural network
-- `Q(a)`: Average value from simulations
-- `N(a)`: Visit count
-
-### Key Components
-
-| Component | File | Purpose |
-|-----------|------|--------|
-| MCTSNode | `MCTS.cjs` | Tree node with Q, N, P statistics |
-| MCTS | `MCTS.cjs` | Search controller |
-| Dirichlet noise | Root node | Exploration diversity |
-| Temperature schedule | Move selection | Opening variety |
-
-### Training Integration
-
-When MCTS is enabled (`--mcts-sims N`), the training target changes:
-
-| Target | Without MCTS | With MCTS |
-|--------|--------------|-----------|
-| Policy | Raw NN output | Visit distribution π(a) |
-| Value | Game outcome | Game outcome (unchanged) |
-
-The network learns to predict: "What move would MCTS choose?"
-
-### Performance Optimization
-
-**Batched Evaluation:** Evaluate multiple leaves in parallel
-```javascript
-// Sequential (slow): 50 sims × 1 NN call = 50 forward passes
-for (let i = 0; i < 50; i++) {
-  const value = await network.run(leaf.state);
-}
-
-// Batched (fast): 50 sims / batch_size NN calls
-for (let batch = 0; batch < batches; batch++) {
-  const leaves = collectLeaves(batch_size);
-  const values = await network.batchPredict(leaves);  // ONE call
-}
-```
-
-**Speedup:** 2-4x faster with batch size 8-16
-
-### Configuration Parameters
-
-| Parameter | CLI Flag | Default | Range |
-|-----------|----------|---------|-------|
-| Simulations | `--mcts-sims` | 0 | 0-1000 |
-| Batch size | `--mcts-batch-size` | 8 | 1-32 |
-| Exploration c | hardcoded | 1.5 | 0.5-3.0 |
-| Dirichlet α | hardcoded | 0.03 | 0.01-0.1 |
-| Temperature | hardcoded | 1.0→0.0 | 0.0-2.0 |
-
-### Example Usage
-
-```bash
-# Enable MCTS with 50 simulations per move
-node src/server/train_tfjs.cjs --cycles 10 --games 100 --mcts-sims 50 --architecture conv
-
-# Quick test with 25 simulations
-node src/server/train_tfjs.cjs --cycles 3 --games 10 --mcts-sims 25 --architecture conv
-```
-
-### Known Issues (Resolved)
-
-**Value Perspective Bug (Fixed in `28ca800`):**
-
-Prior to this fix, MCTS backpropagation incorrectly handled neural network value outputs. The NN evaluates positions from the perspective of the player whose turn it is at the leaf, but backpropagation expected values from the root player's perspective.
-
-```javascript
-// Bug: NN value from leaf.player's perspective passed directly
-this._backpropagate(path, nnValue, rootPlayer);
-
-// Fix: Flip value if leaf is opponent's turn
-const valueFromRootPerspective = leaf.player === rootPlayer ? nnValue : -nnValue;
-this._backpropagate(path, valueFromRootPerspective, rootPlayer);
-```
-
-**Impact:** Network trained on inverted values, learning to play badly (30% win rate vs Random).
-
----
-
-## Performance Characteristics
-
-### Computational Complexity
-
-| Operation | Complexity | Typical Time |
-|-----------|------------|--------------|
-| State encoding | O(rows × cols) | < 1 ms |
-| Network forward pass | O(weights) | ~5-10 ms |
-| Move validation | O(1) per move | < 1 ms |
-| Immediate reward calc | O(moves × weight) | ~200-500 ms |
-| Training iteration | O(samples × weights) | varies |
-
-### Memory Usage
-
-- Network weights: 160K parameters × 8 bytes ≈ 1.3 MB
-- Training data buffer: variable (depends on games stored)
-- Per-game state: 401 floats × 200 moves ≈ 320 KB
-
-### Bottlenecks
-
-1. **Immediate reward calculation**: Simulates every legal move
-2. **Training iterations**: Can be slow with large datasets
-3. **Grid cloning**: JSON.stringify/parse for deep copy
-
----
-
-## Known Issues & Limitations
-
-### Current Architecture
-
-1. **Heuristic wall at 0%**: Network cannot beat deterministic enclosure heuristic
-2. **No spatial reasoning**: Feedforward net can't model toroidal adjacency
-3. **No strategic lookahead**: Only immediate reward + final outcome
-4. **Overfitting risk**: 30 iterations per cycle is a sweet spot; 100 causes crash-to-zero error
-
-### Brain.js (Deprecated)
-
-Brain.js is still used in the browser game for inference (lightweight, no GPU needed).
-Training has fully migrated to TF.js. Key brain.js limitations that motivated the switch:
-
-1. **No GPU acceleration**: All CPU-based
-2. **Limited architecture options**: Only feedforward/LSTM
-3. **No batch normalization**: Manual scaling required
-4. **No learning rate scheduling**: Fixed rate
-5. **No multi-head outputs**: Single output vector only
-6. **Hard-coded MSE loss**: Can't implement policy+value loss
-
----
-
-## Planned Architectural Improvements
-
-### Value Head (Actor-Critic)
-
-Add a value prediction output to enable strategic position evaluation:
-
-```
-Input: 401
-Shared: [256, 256]
-  ├─ Policy Head: 400 (move probabilities)
-  └─ Value Head: 1 (position value -1 to +1)
-```
-
-### Canonical Board Encoding
-
-Rotation/reflection-invariant state representation:
-- 8-fold symmetry (4 rotations × 2 reflections)
-- Choose canonical form (lexicographically smallest)
-- 8× data efficiency from augmented training samples
-
-### Deeper Network
-
-Evaluate [256, 128] vs current [200] for strategic depth.
-
-### Residual Connections
-
-Skip connections to improve gradient flow in deeper networks.
-
----
-
-## Human vs. AI Telemetry & Supervised / Offline RL Pipeline (`HumanGameLogger`)
-
-To incorporate human strategic play into the training pipeline, the browser/PWA client includes **`HumanGameLogger`** (`game.js` and `src/data/GameLogger.js`):
-
-### Key Design Properties
-1. **Strict Pre-Move Snapshot (`capturePreMoveState`):** State vectors are captured *before* `placeTriangle()` and `claimEnclosedTriangles()` mutate the board, preventing action-into-state data leakage.
-2. **Dual Player-Relative Encodings:**
-   - **`state` (`1,800` floats):** Canonical `10×10×18` one-hot tensor matching `getStateCanonical()` in `src/server/train_tfjs.cjs` (2 diagonal slots × 9 states: `[empty, my_rot0..3, opp_rot0..3]`).
-   - **`legacyState` (`401` floats):** Legacy `10×10×4 + 1` vector matching `getStateFixed()` (`rotation / 4.0` normalization + active player flag `1`).
-3. **Policy & Value Targets:**
-   - **`actionIndex` (`0..399`):** `(move.y * 10 + move.x) * 4 + move.rotation`, mapping 1-to-1 to the 400-logit policy head.
-   - **`valueTarget` ($\{-1.0, 0.0, +1.0\}$):** Computed at game end (including explicit `winnerOverride` when a player forfeits) from the perspective of `move.player`.
-4. **FIFO LocalStorage Buffer & Flush:** Up to `maxGames = 100` completed games are retained under `localStorage['triantica_human_games']` with ID deduplication and automatic oldest-game eviction on quota limits. Clicking the in-game **📤** button downloads `triantica_human_games_YYYY-MM-DD.json` and flushes the buffer.
-
----
-
-## References
-
-- [TensorFlow.js Documentation](https://www.tensorflow.org/js)
-- [Brain.js Documentation](https://github.com/BrainJS/brain.js) (browser inference only)
-- [Reinforcement Learning: An Introduction (Sutton & Barto)](http://incompleteideas.net/book/the-book.html)
-- [Phaser 3 Documentation](https://photonstorm.github.io/phaser3-docs/)
+## 4. Hardware & Framework Portability
+
+### Why `@tensorflow/tfjs-node` Was Selected for Reference Training
+Because MCTS self-play executes `~650,000` tree simulations and `~81,250` batched neural network forward calls (`mctsBatchSize = 8`) per 100-game cycle, running both `GridManager` and TensorFlow inside a single Node.js process eliminates cross-language IPC serialization. On the reference Apple Mac Studio M2 Ultra (`64GB` unified memory), CPU `Float32Array` state buffers and native C++/Accelerate/Metal tensors share physical memory pages with zero PCIe copy latency.
+
+### Running or Extending on Other Platforms
+- **Linux / Windows (CPU or NVIDIA CUDA):** `src/server/train_tfjs.cjs` runs on any x86_64/ARM64 machine via `@tensorflow/tfjs-node` (CPU) or `@tensorflow/tfjs-node-gpu` (CUDA). Use Node.js v20 LTS (`fnm use v20.20.2`) so native `tfjs-node` C++ bindings match the V8 ABI.
+- **Zero-Dependency Pure JavaScript (`src/ai/ConvNetwork.cjs`):** Requires no native compilation and runs on any Node.js version (`v18–v25+`) or browser.
+- **External Python / PyTorch / JAX Training:** Both `train_tfjs.cjs` and the browser `HumanGameLogger` (`src/data/GameLogger.js`, `schemaVersion: "2.0-canonical"`) export standard JSON tensors (`10×10×18` canonical one-hot state + `400`-dim action target + scalar value target $z \in \{-1, 0, +1\}$) that can be loaded directly into PyTorch or JAX.

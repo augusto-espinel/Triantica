@@ -1,4 +1,6 @@
-# TF.js Migration Bug Analysis
+# TF.js Migration Bug Analysis (Historical Post-Mortem: Phase 2 `TF-B1`–`TF-B3`)
+
+> **Historical Context Note:** This document preserves the Phase 2 forensic investigation when migrating the 1-ply feedforward network from `brain.js` (`exp20`) to `@tensorflow/tfjs-node` (`TF-B1`–`TF-B3`). For the current production architecture (`10×10×18` Dual-Head Toroidal `ConvNetwork` + `QuiescenceMCTS-50`, which achieves `100.0%` mastery in `TF-B15`), see **[`docs/AI_ARCHITECTURE.md`](./AI_ARCHITECTURE.md)** and **[`docs/training-book/07-critical-bugs-and-audits.md`](./training-book/07-critical-bugs-and-audits.md)**.
 
 ## Executive Summary
 

@@ -1,6 +1,6 @@
 # Triantica Folder Structure
 
-Last updated: 2026-10-27
+Last updated: 2026-12-17
 
 ## Deployment (`main` branch root `/`)
 
@@ -8,75 +8,90 @@ GitHub Pages serves directly from the `main` branch root (`/`):
 
 ```
 main/
-├── index.html                    # Game (playable)
-├── game.js                       # Game logic
-├── trainedAI_network.json        # Deployed AI network weights
-├── .nojekyll                     # Prevent Jekyll processing
+├── index.html                    # Playable browser / PWA entry point
+├── game.js                       # Phaser 3 scenes + 2.5D toroidal viewport + HumanGameLogger
+├── AIPlayer.js                   # Browser AI wrapper (BrowserConvNetwork + Safety Filter)
+├── trainedAI_network.json        # Deployed champion weights (TF-B15 Cycle 7)
+├── manifest.json                 # PWA web app manifest
+├── sw.js                         # Service worker for offline PWA support
+├── .nojekyll                     # Prevent Jekyll processing on GitHub Pages
 │
-└── dashboard/                    # Training Dashboard (served at /dashboard/)
-    ├── index.html                # Dashboard entry point
-    ├── experiments.json          # Experiment metadata
-    └── data/                     # Training run data & checkpoints
-        └── TF-B*.json            # Individual training run files
+├── dashboard/                    # Training Telemetry Dashboard (served at /dashboard/)
+│   ├── index.html                # Interactive dashboard UI
+│   ├── experiments.json          # Canonical machine-readable experiment catalog
+│   └── data/                     # Per-cycle training JSON logs & model checkpoints
+│       └── TF-B*.json            # Individual experiment telemetry & *_network.json weights
+│
+└── docs/
+    ├── TRAINING_BOOK.md          # Entry point to the 18-chapter RL Training Book
+    └── training-book/            # Zero-Build SPA reader (served at /docs/training-book/)
+        ├── index.html            # SPA reader entry point
+        ├── reader.js             # Hash router, Marked + KaTeX renderer, full-text search
+        ├── triantica-book.css    # Neon Manifold book stylesheet
+        ├── 01-the-game.md .. 12-toroidal-3d-and-telemetry.md
+        └── assets/               # Custom SVG diagrams & high-DPI gameplay screenshots
 ```
 
-### URLs
-- **Game:** `https://augusto-espinel.github.io/Triantica/`
-- **Dashboard:** `https://augusto-espinel.github.io/Triantica/dashboard/`
+### Live URLs
+- **Game (Web / PWA):** `https://augusto-espinel.github.io/Triantica/`
+- **Telemetry Dashboard:** `https://augusto-espinel.github.io/Triantica/dashboard/`
+- **Interactive RL Training Book:** `https://augusto-espinel.github.io/Triantica/docs/training-book/`
 
-## Source Code (`main` branch)
+## Source Code & Tooling (`main` branch)
 
 ```
 triantica/
-├── dashboard/                     # Dashboard source (served at /dashboard/)
-│   ├── index.html
-│   ├── experiments.json
-│   └── data/
-├── docs/                          # Project documentation & experiment journals
-│   ├── TRAINING_BOOK.md
-│   └── QUIESCENCE_MCTS.md
-├── experiments/                   # Training scripts & artifacts
-│   └── backups/                   # Network checkpoints
-├── dist/                          # Vite build output (game)
-├── public/models/                 # Network files
-├── browser/                       # Browser-specific code
-├── src/                           # Source code
-│   ├── core/                      # Game logic
-│   ├── players/                   # Player implementations
-│   ├── server/                    # Training pipeline
-│   └── data/                      # Data utilities
-└── tests/                         # Test files
+├── src/
+│   ├── core/
+│   │   ├── GridManager.js        # Pure game logic, T² manifold graph & 10×10×18 encoding
+│   │   └── GameSession.js        # Headless match orchestrator
+│   ├── ai/
+│   │   └── ConvNetwork.cjs       # Pure-JS 2-Head ConvNet + ToroidalPad2D + Safety Filter
+│   ├── players/
+│   │   ├── PlayerInterface.js    # Standardized player contract
+│   │   ├── AIPlayer.js           # Node.js AI player (ConvNetwork + brain.js fallback)
+│   │   ├── HeuristicPlayer.js    # Deterministic greedy enclosure & cluster baseline
+│   │   └── RandomPlayer.js       # Uniform random baseline
+│   ├── data/
+│   │   ├── GameLogger.js         # Unified experiment & HumanGameLogger telemetry
+│   │   └── ReplayBuffer.js       # ES module replay helper
+│   └── server/
+│       ├── train_tfjs.cjs        # Self-play RL pipeline (TFConvNetwork + QuiescenceMCTS)
+│       ├── MCTS.cjs              # Batched PUCT Monte Carlo Tree Search
+│       ├── QuiescenceMCTS.cjs    # Enclosure-cascade leaf rollouts & root risk shaping
+│       ├── ReplayBuffer.cjs      # Sliding-window circular FIFO replay buffer
+│       ├── GameAuditor.js        # Automated game invariant auditor
+│       ├── runExperiment.js      # CLI benchmark runner
+│       └── server.js             # Local Express API server
+├── scripts/
+│   ├── publish-dashboard.sh      # Validates dashboard/data/ against dashboard/experiments.json
+│   ├── eval_random_2ply.cjs      # 100-game random-2-ply checkpoint evaluation script
+│   └── evaluate.cjs              # Legacy feedforward evaluation script
+├── tests/
+│   ├── validate.js               # 20 automated architecture & telemetry validation tests
+│   └── test_ai_integration.js    # AI integration test suite
+└── experiments/                  # Historical baseline artifacts & backups
 ```
 
-## Deployment Workflow
+## Dashboard Publishing Workflow
 
 ```bash
-# Validate and clean dashboard/data/ against dashboard/experiments.json:
+# 1. Validate and clean dashboard/data/ against dashboard/experiments.json:
 ./scripts/publish-dashboard.sh
 
-# Commit and push to main (GitHub Pages deploys automatically from main /):
+# 2. Commit and push to main (GitHub Pages deploys automatically from main /):
 git add dashboard/
-git commit -m "Update dashboard data"
+git commit -m "docs(dashboard): update experiment telemetry"
 git push origin main
 ```
 
 ## Data Flow
 
-### Training Output
 ```
-train_tfjs.cjs → dashboard/data/TF-B12.json
-               → dashboard/data/TF-B12_network.json
+src/server/train_tfjs.cjs ──► dashboard/data/TF-B15.json              (Cycle telemetry)
+                          ──► dashboard/data/TF-B15_network.json      (Final cycle weights)
+                          ──► dashboard/data/TF-B15_best_network.json (Peak vs-Heuristic weights)
+                                       │
+                                       ▼ (Promoted to production)
+                              trainedAI_network.json                  (Loaded by browser AIPlayer.js)
 ```
-
-### Key Files
-| File | Purpose | Edit |
-|------|---------|------|
-| `dashboard/index.html` | Dashboard HTML/JS | Yes |
-| `dashboard/experiments.json` | Experiment summaries | Yes (after training) |
-| `dashboard/data/*.json` | Training run data | No (auto-generated) |
-| `src/server/train_tfjs.cjs` | Training pipeline | Yes |
-| `docs/TRAINING_BOOK.md` | Experiment journal | Yes |
-
-## Historical Context
-
-**2026-10-27:** Consolidated dashboard hosting exclusively under `/dashboard/` (`dashboard/` directory) while keeping `docs/` purely for documentation (`TRAINING_BOOK.md`, `QUIESCENCE_MCTS.md`, etc.). GitHub Pages deploys directly from `main` branch `/`.

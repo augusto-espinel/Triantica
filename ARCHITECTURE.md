@@ -1,228 +1,157 @@
 # Triantica Unified Architecture
 
-**Goal**: Single codebase that runs in browser (GitHub Pages) and locally (Node.js) with full experiment capabilities.
+**Goal:** A single, modular JavaScript codebase that powers the interactive browser/PWA game (`game.js`), headless Node.js MCTS self-play training (`src/server/train_tfjs.cjs`), and telemetry dashboard (`dashboard/`) from one shared topological rules engine (`src/core/GridManager.js`).
 
 ---
 
 ## Design Principles
 
-1. **Single Source of Truth** - Game logic lives in one place, used by all modes
-2. **Player Interface** - Standardized interface for all player types
-3. **Platform Abstraction** - Core logic works in browser and Node.js
-4. **Data Portability** - Training data format is consistent across modes
-5. **Local Acceleration** - Leverage M2 Ultra for parallel experiments
+1. **Single Source of Truth (`src/core/GridManager.js`):** All placement legality, toroidal/manifold adjacency, enclosure detection, cluster BFS scoring, and `10×10×18` canonical state encoding live in one platform-agnostic module with zero DOM or Phaser dependencies.
+2. **Strict Engine–View Separation:** The 2.5D tilted toroidal viewport, wrap-around panning, zoom, and 3D manifold projections (`game.js`) operate purely in the View-Projection layer via forward/inverse coordinate transforms, never mutating canonical grid coordinates $(g_x, g_y) \in \{0\dots 9\}^2$.
+3. **Standardized Player Interface (`src/players/PlayerInterface.js`):** Uniform contract across `RandomPlayer`, `HeuristicPlayer`, `AIPlayer`, and human UI input.
+4. **Hardware-Agnostic Tensor Portability:** Model weights (`trainedAI_network.json`, `dashboard/data/*_network.json`) and human/self-play match trajectories (`schemaVersion: "2.0-canonical"`) are serialized in portable JSON formats runnable in `@tensorflow/tfjs-node` (C++/Accelerate/Metal/CUDA), pure-JS (`src/ai/ConvNetwork.cjs`), or external Python/PyTorch pipelines.
 
 ---
 
 ## Architecture Overview
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                    GAME LOGIC (Platform-Agnostic)               │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │                     GridManager                           │  │
-│  │  - Pure JS, no DOM/Phaser dependencies                   │  │
-│  │  - Exported as ES module + global for browser            │  │
-│  └──────────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-        ┌─────────────────────┼─────────────────────┐
-        ▼                     ▼                     ▼
-┌───────────────┐     ┌───────────────┐     ┌───────────────┐
-│    BROWSER    │     │   NODE.JS     │     │   SPAWNED     │
-│     MODE      │     │    SERVER     │     │    AGENT      │
-├───────────────┤     ├───────────────┤     ├───────────────┤
-│ GameScene     │     │ Experiment    │     │ AgentPlayer   │
-│ (Phaser UI)   │     │ Runner        │     │ (OpenClaw)    │
-│               │     │               │     │               │
-│ BrowserPlayer │     │ Worker Pool   │     │ LLM Strategy  │
-│ (Human UI)    │     │ (Parallel)    │     │               │
-└───────────────┘     └───────────────┘     └───────────────┘
-        │                     │                     │
-        ▼                     ▼                     ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    PLAYER INTERFACE                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │  getMove(gridManager, playerNumber) → {x, y, rotation}    │  │
-│  │  isReady() → boolean                                       │  │
-│  │  recordResult(won) → void                                  │  │
-│  └──────────────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    DATA LAYER                                   │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │  GameLog {                                                │  │
-│  │    id, timestamp, players, winner, moves[],               │  │
-│  │    trainingSamples: [{state, move, reward}]               │  │
-│  │  }                                                        │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                 │
-│  Browser: localStorage + JSON download                          │
-│  Server: JSON files + SQLite aggregation                        │
-└─────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│              CORE GAME ENGINE (Platform-Agnostic ES Module)          │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │                   src/core/GridManager.js                      │  │
+│  │  • Dual Face-Adjacency Manifold Graph G = (V_T, E_edge, E_vert)│  │
+│  │  • Full T² Toroidal Topology (main) & Hybrid 2D (2d-variant)   │  │
+│  │  • Canonical 10×10×18 One-Hot Encoding (getCanonicalState)     │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────┬───────────────────────────────────┘
+                                   │
+         ┌─────────────────────────┼─────────────────────────┐
+         ▼                         ▼                         ▼
+┌─────────────────┐       ┌─────────────────┐       ┌─────────────────┐
+│  BROWSER / PWA  │       │ NODE.JS SERVER  │       │ EVALUATION CLI  │
+├─────────────────┤       ├─────────────────┤       ├─────────────────┤
+│ game.js         │       │ train_tfjs.cjs  │       │ runExperiment.js│
+│ (Phaser 3 UI)   │       │ QuiescenceMCTS  │       │ eval_tfjs.cjs   │
+│                 │       │ ReplayBuffer    │       │                 │
+│ AIPlayer.js     │       │ TFConvNetwork   │       │ ConvNetwork.cjs │
+│ (BrowserConvNet)│       │ (ToroidalPad2D) │       │ HeuristicPlayer │
+└────────┬────────┘       └────────┬────────┘       └────────┬────────┘
+         │                         │                         │
+         └─────────────────────────┼─────────────────────────┘
+                                   ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                    TELEMETRY & PERSISTENCE LAYER                     │
+│  ┌────────────────────────────────────────────────────────────────┐  │
+│  │  • Browser HvAI: HumanGameLogger (localStorage FIFO + Export)  │  │
+│  │  • Training Runs: dashboard/data/TF-B*.json & *_network.json   │  │
+│  │  • Dashboard UI: dashboard/index.html & experiments.json       │  │
+│  └────────────────────────────────────────────────────────────────┘  │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## File Structure
+## Repository Layout
 
 ```
 triantica/
 ├── src/
 │   ├── core/
-│   │   ├── GridManager.js      # Pure game logic (extracted)
-│   │   ├── GameSession.js      # Orchestrates game between 2 players
-│   │   └── constants.js        # Board size, rotations, etc.
+│   │   ├── GridManager.js        # Pure game logic, T² manifold graph & 10×10×18 encoding
+│   │   └── GameSession.js        # Headless match orchestrator between any 2 players
+│   │
+│   ├── ai/
+│   │   └── ConvNetwork.cjs       # Pure-JS 2-Head ConvNet + ToroidalPad2D + Safety Filter
 │   │
 │   ├── players/
-│   │   ├── AIPlayer.js         # Neural network (refactored)
-│   │   ├── RandomPlayer.js     # Random valid moves
-│   │   ├── BrowserPlayer.js    # Human via Phaser UI
-│   │   └── AgentPlayer.js      # Spawned OpenClaw agent
+│   │   ├── PlayerInterface.js    # Base player contract
+│   │   ├── AIPlayer.js           # Node.js AI player (ConvNetwork + brain.js legacy)
+│   │   ├── HeuristicPlayer.js    # Deterministic greedy enclosure & cluster baseline
+│   │   └── RandomPlayer.js       # Uniform random legal-move baseline
 │   │
 │   ├── data/
-│   │   ├── GameLogger.js       # Unified logging
-│   │   ├── TrainingData.js     # Training sample extraction
-│   │   └── Export.js           # JSON/CSV export utilities
+│   │   ├── GameLogger.js         # Unified experiment & HumanGameLogger telemetry
+│   │   └── ReplayBuffer.js       # ES module replay helper
 │   │
 │   └── server/
-│       ├── server.js           # Express server
-│       ├── experimentRunner.js # Batch experiments
-│       ├── workerPool.js       # Parallel game execution
-│       └── api.js              # REST endpoints
+│       ├── train_tfjs.cjs        # Self-play RL pipeline (TFConvNetwork + QuiescenceMCTS)
+│       ├── MCTS.cjs              # Batched PUCT Monte Carlo Tree Search
+│       ├── QuiescenceMCTS.cjs    # Enclosure-cascade leaf rollouts & risk shaping
+│       ├── ReplayBuffer.cjs      # Sliding-window circular FIFO replay buffer
+│       ├── GameAuditor.js        # Automated game invariant auditor
+│       ├── runExperiment.js      # CLI benchmark runner
+│       └── server.js             # Local Express API server
 │
-├── browser/
-│   ├── game.js                 # Phaser scenes (visual only)
-│   ├── index.html              # Entry point
-│   └── browserEntry.js         # Connects UI to core
+├── dashboard/
+│   ├── index.html                # Interactive training telemetry dashboard
+│   ├── experiments.json          # Canonical machine-readable experiment catalog
+│   └── data/                     # Per-cycle training JSON logs & model checkpoints
 │
-├── experiments/
-│   └── data/                   # Generated logs
+├── docs/
+│   ├── TRAINING_BOOK.md          # Entry point to the 18-chapter RL Training Book
+│   ├── training-book/            # Zero-Build SPA reader & modular markdown chapters
+│   ├── AI_ARCHITECTURE.md        # Neural network & MCTS technical specification
+│   ├── QUIESCENCE_MCTS.md        # Quiescence MCTS mathematical specification
+│   ├── EXECUTION_ROADMAP.md      # 2D release & 3D manifold roadmap
+│   ├── TOROIDAL_3D_VISUALIZATION_CONCEPT.md # 2.5D/3D viewport projection spec
+│   └── UI_VISUAL_IDENTITY_SPEC.md # "Neon Manifold" design system
 │
-├── package.json                # Node.js deps + scripts
-├── vite.config.js              # Browser bundler
-└── ARCHITECTURE.md             # This file
+├── tests/
+│   ├── validate.js               # 20 automated validation tests
+│   └── test_ai_integration.js    # AI integration test suite
+│
+├── index.html                    # Main game entry point (PWA enabled)
+├── game.js                       # Phaser 3 scenes (BootScene, MenuScene, GameScene)
+├── AIPlayer.js                   # Browser AI wrapper (BrowserConvNetwork + Safety Filter)
+└── trainedAI_network.json        # Production champion weights (TF-B15 Cycle 7)
 ```
 
 ---
 
-## Player Interface
+## Player Interface Contract (`src/players/PlayerInterface.js`)
 
 ```javascript
-// All players implement this interface
-class PlayerInterface {
-  constructor(playerNumber, config = {}) {}
-  
-  // Called when it's this player's turn
-  // Returns a Promise resolving to {x, y, rotation}
+export class PlayerInterface {
+  constructor(playerNumber, config = {}) {
+    this.playerNumber = playerNumber;
+    this.config = config;
+  }
+
+  // Returns a Promise resolving to { x, y, rotation }
   async getMove(gridManager) {
     throw new Error('Must implement getMove()');
   }
-  
-  // Check if player is ready to play
+
   isReady() {
     return true;
   }
-  
-  // Called after game ends
-  // winner: 0 (draw), 1, or 2
+
   recordResult(winner) {}
-  
-  // Optional: called before game starts
+
   async initialize() {}
-  
-  // Optional: for trainable players
-  getTrainingData() {
-    return [];
-  }
 }
 ```
 
 ---
 
-## Experiment Types
+## Training Acceleration & Runtime Portability
 
-| Type | Player 1 | Player 2 | Purpose |
-|------|----------|----------|---------|
-| **self-play** | Trained AI | Trained AI (clone) | Generate training data |
-| **vs-random** | Trained AI | RandomPlayer | Quality benchmark |
-| **vs-agent** | Trained AI | AgentPlayer (me) | Qualitative test |
-| **human** | BrowserPlayer | Trained AI | Human gameplay |
+### Unified Node.js + TensorFlow.js Architecture (`@tensorflow/tfjs-node`)
+Because AlphaZero-style self-play alternates between CPU-bound tree traversal (`GridManager.clone()`, `executeMove()`, `countWouldBeEnclosed()`) and neural network leaf evaluation (`mctsBatchSize = 8`) thousands of times per game, keeping both the rules engine and the tensor backend inside a single Node.js process avoids cross-process IPC serialization bottlenecks.
 
----
-
-## Local Acceleration Strategy (M2 Ultra)
-
-### Option 1: Node.js Worker Threads
-```javascript
-// Run N games in parallel
-const pool = new WorkerPool(8); // 8 parallel games
-const results = await pool.runGames(100, config);
-```
-
-### Option 2: TensorFlow.js + Metal GPU (Current Implementation)
-```javascript
-// TF.js uses Metal GPU acceleration via native bindings
-const tf = require('@tensorflow/tfjs-node');
-// Requires Node v20 LTS (Node v25 breaks native bindings)
-// ~100x faster than CPU-only brain.js training
-const result = await model.fit(trainX, trainY, {
-  epochs: 30,
-  batchSize: 256,
-  learningRate: 0.1
-});
-```
-
-> **Note:** Brain.js is retained only for browser-side inference in the Phaser
-> game client. All training uses TF.js with Metal GPU.
+- **On Apple Silicon (MacBook Pro / Mac Studio with Unified Memory):** `@tensorflow/tfjs-node` executes native C++ / Apple Accelerate / Metal operations directly against shared unified memory pages (`800 GB/s` on M2 Ultra), eliminating CPU$\leftrightarrow$GPU PCIe copy stalls on small MCTS batches (`B = 8`) and saturating SIMD tiles during replay-buffer backpropagation (`B = 256`).
+- **On Linux / Windows (x86_64 CPU or NVIDIA CUDA):** The exact same `src/server/train_tfjs.cjs` pipeline runs on standard x86_64 CPUs via `@tensorflow/tfjs-node` or on NVIDIA GPUs via `@tensorflow/tfjs-node-gpu`.
+- **Zero-Dependency Pure-JS Inference (`src/ai/ConvNetwork.cjs` & `AIPlayer.js`):** For browser play (`index.html`), automated tests (`npm test`), or lightweight CLI evaluation without native C++ addons, `ConvNetwork.cjs` implements the complete 3-layer circular-padded ConvNet (`ToroidalPad2D`), Batch Normalization, Policy/Value heads, and $O(1)$ Tactical Safety Filter in pure JavaScript.
 
 ---
 
-## Data Format
+## Telemetry & Data Schemas
 
-### Game Log
-```json
-{
-  "id": "game-20261018-120000-001",
-  "timestamp": "2026-10-18T12:00:00Z",
-  "experiment": "EXP-001",
-  "type": "self-play",
-  "players": {
-    "1": { "type": "ai", "difficulty": "medium" },
-    "2": { "type": "ai", "difficulty": "medium" }
-  },
-  "winner": 1,
-  "moves": 156,
-  "duration_ms": 5420,
-  "finalScores": { "1": 67, "2": 54 },
-  "trainingSamples": [
-    {
-      "moveIndex": 0,
-      "player": 1,
-      "state": [0, -1, 0, -1, ...],
-      "move": { "x": 5, "y": 5, "rotation": 0 },
-      "immediateReward": 0,
-      "finalReward": 0.64
-    }
-  ]
-}
-```
+### 1. Self-Play Cycle Telemetry (`dashboard/data/TF-B*.json`)
+See **[`docs/training-book/appendices.md`](./docs/training-book/appendices.md)** for the full schema of per-cycle evaluation metrics (`vsRandom`, `vsHeuristic` Raw, `vsHeuristicSafe` with P1/P2 splits, cluster score percentiles, and loss curves) and **[`docs/training-book/09-experiment-reference.md`](./docs/training-book/09-experiment-reference.md)** for the canonical experiment benchmark table.
 
-### Training Export
-```json
-{
-  "samples": 15600,
-  "games": 100,
-  "format": "tfjs",
-  "data": [
-    { "input": [...], "output": [...] }
-  ]
-}
-```
-
-### Human vs. AI Telemetry Export (`HumanGameLogger` — `schemaVersion: "2.0-canonical"`)
+### 2. Human vs. AI Telemetry Export (`HumanGameLogger` — `schemaVersion: "2.0-canonical"`)
 
 Browser and PWA `HvAI` sessions persist completed matches in `localStorage` (`triantica_human_games`) using a 100-game FIFO ring buffer with deduplication and quota-safe eviction. Clicking the **📤 Export** button next to the scoreboard downloads the JSON payload and flushes the buffer:
 
@@ -267,64 +196,3 @@ Browser and PWA `HvAI` sessions persist completed matches in `localStorage` (`tr
   ]
 }
 ```
-
----
-
-## API Design (Local Server)
-
-```
-POST /api/experiment
-  body: { type: "self-play", count: 100 }
-  response: { experimentId, estimatedTime }
-
-GET /api/experiment/:id/status
-  response: { completed, total, eta_seconds }
-
-GET /api/experiment/:id/results
-  response: { metrics, downloadUrl }
-
-POST /api/train
-  body: { experimentId, iterations: 500 }
-  response: { trainingId, status }
-
-GET /api/export/:experimentId/training-data
-  response: JSON download
-```
-
----
-
-## Migration Path
-
-### Phase 1: Extract Core Logic ✅ (Next)
-1. Move GridManager to `src/core/GridManager.js`
-2. Remove Phaser dependencies from GridManager
-3. Create ES module exports + global for browser
-
-### Phase 2: Create Players
-1. Refactor AIPlayer to use interface
-2. Create RandomPlayer
-3. Create BrowserPlayer wrapper
-
-### Phase 3: Add Server
-1. Simple Express server
-2. Worker pool for parallel games
-3. File-based logging
-
-### Phase 4: Agent Integration
-1. AgentPlayer class
-2. OpenClaw session spawning
-3. LLM-based move decisions
-
-### Phase 5: Training Pipeline
-1. Automatic training data generation
-2. Batch training from accumulated data
-3. Model versioning
-
----
-
-## Backward Compatibility
-
-- `game.js` becomes thin Phaser wrapper
-- Browser mode works exactly as before
-- All existing functionality preserved
-- Visual rendering unchanged

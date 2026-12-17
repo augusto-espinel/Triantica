@@ -17,18 +17,19 @@ node src/server/train_tfjs.cjs --cycles 10 --games 100 --eval-games 100 \
   --mcts-sims 50 --architecture conv --learning-rate 0.001
 
 # Phase 5: Quiescence MCTS + Sliding-Window Pure Self-Play (TF-B14 — 2D Champion)
-node src/server/train_tfjs.cjs --cycles 10 --games 100 --eval-games 100 \
-  --mcts-sims 50 --architecture conv --learning-rate 0.0004 --lr-decay cosine --min-lr 0.0001 \
-  --quiescence-mode greedy --quiescence-depth 5 --risk-penalty 0.25 --enclosure-bonus 0.15 \
+node src/server/train_tfjs.cjs --cycles 10 --games 100 --eval-games 100 --iterations 10 \
+  --mcts-sims 50 --mcts-batch-size 8 --architecture conv \
+  --learning-rate 0.0004 --lr-schedule cosine --min-learning-rate 0.0001 \
+  --quiescence-mode greedy --quiescence-depth 5 --risk-penalty 0.25 \
   --replay-buffer-size 45000 --start-from dashboard/data/TF-B13_network.json \
   --output dashboard/data/TF-B14.json
 
 # Phase 6: Full T² Toroidal Manifold + Circular Conv + Safety Filter (TF-B15 — 100% Champion)
-node src/server/train_tfjs.cjs --cycles 10 --games 100 --eval-games 100 \
-  --mcts-sims 50 --architecture conv --toroidal-pad true --toroidal-placement true \
-  --learning-rate 0.0003 --lr-decay cosine --min-lr 0.00008 \
-  --quiescence-mode greedy --quiescence-depth 5 --risk-penalty 0.25 --enclosure-bonus 0.15 \
-  --safety-filter true --replay-buffer-size 45000 \
+node src/server/train_tfjs.cjs --cycles 10 --games 100 --eval-games 100 --iterations 10 \
+  --mcts-sims 50 --mcts-batch-size 8 --architecture conv \
+  --learning-rate 0.0003 --lr-schedule cosine --min-learning-rate 0.00008 \
+  --quiescence-mode greedy --quiescence-depth 5 --risk-penalty 0.25 \
+  --safety-filter true --safety-top-k 12 --replay-buffer-size 45000 \
   --start-from dashboard/data/TF-B14_best_network.json \
   --output dashboard/data/TF-B15.json
 ```
@@ -36,17 +37,15 @@ node src/server/train_tfjs.cjs --cycles 10 --games 100 --eval-games 100 \
 ### Evaluation Commands
 
 ```bash
-# Evaluate champion network against HeuristicPlayer (100 random-2-ply openings, P1/P2 split)
-node src/server/evaluate.cjs --network trainedAI_network.json \
-  --opponent heuristic --games 100
+# Run automated validation and AI integration tests
+npm test
+npm run test:ai
 
-# Evaluate against RandomPlayer
-node src/server/evaluate.cjs --network trainedAI_network.json \
-  --opponent random --games 100
+# Evaluate a ConvNet checkpoint against HeuristicPlayer & RandomPlayer (100 random-2-ply openings, P1/P2 split)
+node scripts/eval_random_2ply.cjs trainedAI_network.json 100
 
-# Full cross-checkpoint tournament
-node src/server/evaluate.cjs --network dashboard/data/TF-B15_best_network.json \
-  --tournament --games 50
+# Run CLI experiment session (vs-random or self-play)
+npm run experiment -- --type vs-random --count 100
 ```
 
 ---
@@ -61,21 +60,25 @@ triantica/
 ├── src/
 │   ├── core/
 │   │   ├── GridManager.js         # T² toroidal game engine, enclosures & cluster BFS
-│   │   ├── ToroidalViewport.js    # 2D toroidal panning & wrap-around coordinate projection
-│   │   └── Torus3DView.js         # Synchronized 3D interactive parametric ring torus view
+│   │   └── GameSession.js         # Headless match orchestrator between any 2 players
+│   ├── ai/
+│   │   └── ConvNetwork.cjs        # Pure-JS 10×10×18 2-Head ConvNet + ToroidalPad2D + Safety Filter
 │   ├── players/
-│   │   ├── AIPlayer.js            # Browser/server ConvNet + 3 difficulty tiers (Easy/Med/Hard)
-│   │   ├── HeuristicPlayer.js     # Deterministic 2-ply tactical baseline opponent
+│   │   ├── PlayerInterface.js     # Standardized player contract
+│   │   ├── AIPlayer.js            # Node.js AI player (ConvNetwork + brain.js fallback)
+│   │   ├── HeuristicPlayer.js     # Deterministic 1-ply tactical baseline opponent
 │   │   └── RandomPlayer.js        # Uniform random baseline opponent
 │   ├── data/
-│   │   └── HumanGameLogger.js     # Telemetry logger for human-vs-AI matches (/api/human-games)
+│   │   ├── GameLogger.js          # Unified experiment & HumanGameLogger telemetry (schema 2.0-canonical)
+│   │   └── ReplayBuffer.js        # ES module replay helper
 │   └── server/
-│       ├── ConvNetwork.cjs        # 10×10×18 2-Head ConvNet + ToroidalPad2D + Safety Filter
 │       ├── MCTS.cjs               # Batched PUCT Monte Carlo Tree Search
 │       ├── QuiescenceMCTS.cjs     # Quiescence cascade rollouts + root prior risk shaping
 │       ├── ReplayBuffer.cjs       # Sliding-window FIFO experience replay buffer
-│       ├── train_tfjs.cjs         # Unified TF.js Metal/AMX self-play training pipeline
-│       └── evaluate.cjs           # 2-ply random-opening evaluation harness (P1/P2 split)
+│       ├── GameAuditor.js         # Automated game invariant auditor
+│       ├── train_tfjs.cjs         # Unified TF.js self-play training & 3-way evaluation pipeline
+│       ├── runExperiment.js       # CLI experiment runner
+│       └── server.js              # Local Express API server
 ├── dashboard/
 │   ├── index.html                 # Interactive training telemetry dashboard UI
 │   ├── experiments.json           # Experiment catalog & milestone summaries
@@ -85,7 +88,11 @@ triantica/
 │   ├── training-book/             # Modular Training Book chapters (01..12 + Appendices)
 │   ├── AI_ARCHITECTURE.md         # Deep-dive tensor & network reference
 │   ├── EXECUTION_ROADMAP.md       # 2D release & 3D manifold generalization roadmap
-│   └── QUIESCENCE_MCTS.md         # Quiescence MCTS mathematical specification
+│   ├── QUIESCENCE_MCTS.md         # Quiescence MCTS mathematical specification
+│   ├── TOROIDAL_3D_VISUALIZATION_CONCEPT.md # 2.5D/3D viewport projection spec
+│   └── UI_VISUAL_IDENTITY_SPEC.md # "Neon Manifold" design system
+├── game.js                        # Phaser 3 client (MenuScene, GameScene, 2.5D toroidal viewport, HumanGameLogger)
+├── AIPlayer.js                    # Browser AI wrapper (BrowserConvNetwork + Easy/Med/Hard tiers)
 └── trainedAI_network.json         # Production champion weights (TF-B15 Cycle 7: 99% Raw / 100% +Safety)
 ```
 
@@ -102,18 +109,18 @@ triantica/
 | `--cycles` | `10` | Number of self-play + gradient descent cycles |
 | `--games` | `100` | Self-play games generated per cycle |
 | `--eval-games` | `100` | Evaluation games per opponent (`RandomPlayer` & `HeuristicPlayer`, 50 P1 / 50 P2) |
-| `--architecture` | `conv` | Network architecture (`conv` 18-channel Actor-Critic or `dense` 401-input MLP) |
-| `--toroidal-pad` | `true` | Circular toroidal padding (`ToroidalPad2D`) across all `3×3` `Conv2D` layers |
-| `--toroidal-placement` | `true` | Full $T^2$ modulo vertex corner legality in `GridManager.hasCorner` |
-| `--mcts-sims` | `50` | MCTS simulations per move during self-play training (`mctsBatchSize = 8`) |
-| `--quiescence-mode` | `greedy` | Quiescence rollout mode at MCTS leaves (`none`, `greedy`, `hybrid`) |
+| `--architecture` | `dense` | Network architecture (`conv` 18-channel Actor-Critic + `ToroidalPad2D` or `dense` 401-input MLP) |
+| `--mcts-sims` | `0` | MCTS simulations per move during self-play training (`50` for AlphaZero runs) |
+| `--mcts-batch-size` | `8` | Virtual-loss leaf batch size for parallel neural network evaluation inside MCTS |
+| `--quiescence-mode` | `none` | Quiescence rollout mode at MCTS leaves (`none`, `greedy`, `heuristic`, `hybrid`) |
 | `--quiescence-depth` | `5` | Maximum forced enclosure-cascade depth simulated at MCTS leaves |
-| `--risk-penalty` | `0.25` | Leaf value & root prior penalty weight for moves leaving opponent enclosures |
-| `--enclosure-bonus` | `0.15` | Leaf value & root prior bonus weight for moves claiming enclosures |
-| `--safety-filter` | `true` | Enable inference-time top-$K$ ($K=12$) tactical safety filter during evaluation |
-| `--replay-buffer-size` | `45000` | Sliding-window FIFO experience replay capacity (`~3.5` cycles of dual-side MCTS) |
-| `--learning-rate` | `0.0003` | Initial Adam learning rate |
-| `--lr-decay` | `cosine` | Learning rate schedule (`none` or `cosine` decay down to `--min-lr`) |
+| `--risk-penalty` | `0.15` | Leaf value & root prior penalty weight for moves leaving opponent enclosures (`0.20–0.25` for `greedy`) |
+| `--safety-filter` | `true` | Enable inference-time top-$K$ tactical safety filter during 3-way evaluation |
+| `--safety-top-k` | `12` | Number of top policy candidates inspected by the tactical safety filter |
+| `--replay-buffer-size` | `45000` | Sliding-window FIFO experience replay capacity (`~3.2` cycles of dual-side MCTS) |
+| `--learning-rate` | `0.05` | Initial learning rate (`0.0003–0.001` with Adam for `--architecture conv`) |
+| `--lr-schedule` | `cosine` | Learning rate schedule across cycles (`cosine`, `step`, or `constant`) |
+| `--min-learning-rate` | `0.2 × LR` | Floor learning rate at final cycle when `--lr-schedule cosine` is active |
 
 ### 2. Dashboard Telemetry Schema (`dashboard/data/TF-*.json`)
 

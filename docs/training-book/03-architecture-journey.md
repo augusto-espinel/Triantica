@@ -39,12 +39,16 @@ const output = net.run(inputState);
 
 To break past the limitations of a CPU-only feedforward network, we migrated the training pipeline to **TensorFlow.js (`@tensorflow/tfjs-node`)**. This unlocked custom masked cross-entropy loss functions, 2D convolutional layers (`Conv2D`), multi-head Actor-Critic outputs, manual gradient control (`tf.variableGrads`), and hardware-accelerated matrix math on the Mac Studio M2 Ultra:
 
-| Capability | `brain.js` (Phase 1) | `TensorFlow.js` (`tfjs-node`, Phases 2–5) |
+| Capability | `brain.js` (Phase 1) | `TensorFlow.js` (`tfjs-node`, Phases 2–6) |
 | :--- | :--- | :--- |
 | **Loss Functions** | Unmasked 400-output MSE only | Custom Legal-Move Masked Cross-Entropy + Value MSE |
 | **Network Topology** | 1-layer Feedforward MLP (`401 → 200 → 400`) | Shared $3\times 3$ Conv2D Trunk + Dual Policy/Value Heads + `ToroidalPad2D` |
-| **Hardware Acceleration** | Single-threaded CPU JavaScript | Native C++ / Apple Accelerate / Metal unified memory execution |
+| **Hardware Acceleration** | Single-threaded CPU JavaScript | Native C++ / Apple Accelerate / Metal / CUDA execution |
 | **Gradient Control** | Black-box `.train()` loop | Explicit `tf.tidy()` / `tf.variableGrads()` with custom mini-batching |
+
+> **Why TensorFlow.js (`@tensorflow/tfjs-node`) Instead of Python / PyTorch?**  
+> Because Triantica's core game engine (`src/core/GridManager.js`), Phaser 3 browser UI (`game.js`), and MCTS search tree (`src/server/QuiescenceMCTS.cjs`) are written in JavaScript, keeping the neural network training loop inside the same Node.js process via `@tensorflow/tfjs-node` eliminates cross-language IPC serialization overhead across the `~650,000` tree simulations executed per 100-game cycle.  
+> That said, **this stack choice was tailored to a unified-memory Apple Silicon workstation (MacBook Pro / Mac Studio M2 Ultra) and is not the only way to train or extend the agent**: contributors on Linux/Windows can run `@tensorflow/tfjs-node-gpu` (CUDA), use the zero-dependency pure-JS inference engine (`src/ai/ConvNetwork.cjs`), or export the standardized `10×10×18` canonical JSON trajectories directly into a Python PyTorch / JAX pipeline.
 
 ![The 5-Stage Architecture Climb — Breaking the Heuristic Wall](./assets/diagrams/architecture-climb.svg)
 
@@ -183,7 +187,7 @@ We built a dedicated numerical audit suite (`reward_forensic_audit.cjs` and `rew
 **Three Enduring Lessons from the Migration Audit:**
 1. **Experience Replay is Non-Negotiable:** Training only on the current cycle's games causes the network to oscillate and forget earlier board configurations. Adding the **500,000-state sliding-window Replay Buffer** (`--replay-buffer-size 500000 --replay-ratio 2.0`) stabilized every subsequent TF.js run.
 2. **Suppressing Illegal Moves Beat `Random`, Not `Heuristic`:** `exp20`'s `91%` win rate against `RandomPlayer` was largely achieved by learning legal corner-touch boundaries and basic 1-ply captures—not deep territorial strategy. Against `HeuristicPlayer`, both `exp20` and `TF-B1` scored **`0.0%`**.
-3. **Core Engineering Principle (Masked Cross-Entropy over Active Decisions):** A policy loss function must neither average MSE across 399 unchosen outputs (which dilutes the chosen move gradient by $400\times$, see Bug #10 in Chapter 7) nor leave unchosen legal moves unconstrained. This realization directly led to our **Legal-Move Masked Softmax Cross-Entropy** ($-\sum_{a \in \text{legal}} \pi_{\text{MCTS}}(a) \log p(a)$) in the convolutional Actor-Critic network (`src/server/ConvNetwork.cjs`).
+3. **Core Engineering Principle (Masked Cross-Entropy over Active Decisions):** A policy loss function must neither average MSE across 399 unchosen outputs (which dilutes the chosen move gradient by $400\times$, see Bug #10 in Chapter 7) nor leave unchosen legal moves unconstrained. This realization directly led to our **Legal-Move Masked Softmax Cross-Entropy** ($-\sum_{a \in \text{legal}} \pi_{\text{MCTS}}(a) \log p(a)$) in the convolutional Actor-Critic network (`src/ai/ConvNetwork.cjs`).
 
 ---
 

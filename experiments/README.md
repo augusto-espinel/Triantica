@@ -1,45 +1,15 @@
-# Experiments Directory
+# Experiments Directory (`experiments/`)
 
-This directory contains experiment results and artifacts.
-
-## Structure
-
-```
-experiments/
-├── EXP-001-baseline/           # First experiment
-│   ├── config.json             # Parameters used
-│   ├── network.json            # Trained weights
-│   ├── metrics.json            # Performance summary
-│   └── notes.md                # Observations
-├── EXP-002-architecture/       # Architecture experiment
-│   └── ...
-└── experiments.csv             # Summary spreadsheet
-```
-
-## Naming Convention
-
-Format: `EXP-NNN-description`
-
-- `EXP-001-baseline`: Establishing baseline performance
-- `EXP-002-smaller-net`: Testing smaller architecture
-- `EXP-003-no-immediate`: Removing immediate reward shaping
-- `EXP-004-higher-exploration`: Testing 30% exploration
-
-## Quick Start
-
-1. Create experiment directory: `mkdir experiments/EXP-NNN-desc`
-2. Run training with metrics
-3. Export metrics JSON
-4. Write notes.md with observations
-5. Update experiments.csv summary
-
-## Summary CSV Format
-
-```csv
-id,date,description,architecture,win_rate_vs_random,win_rate_vs_prev,avg_decision_ms,training_error,notes
-EXP-001,2026-10-18,baseline,401-200-400,,,,,
-```
+This directory contains historical baseline datasets (`experiments/data/baseline-random-100.json`) and early feedforward network checkpoints (`experiments/backups/`).
 
 ---
 
-See `docs/EXPERIMENT_TEMPLATE.md` for full template.
+## Where Latest Experiment Telemetry Lives (`dashboard/`)
+
+Starting with the TensorFlow.js migration (`TF-B1` through `TF-B15`), all training telemetry, per-cycle evaluation metrics, and trained neural network checkpoints (`*_network.json` and `*_best_network.json`) are stored in **`dashboard/data/`** and indexed in **`dashboard/experiments.json`** so they are automatically rendered by the live Telemetry Dashboard:
+
+- **Live Telemetry Dashboard:** [https://augusto-espinel.github.io/Triantica/dashboard/](https://augusto-espinel.github.io/Triantica/dashboard/)
+- **Canonical Experiment Reference Table:** [`docs/training-book/09-experiment-reference.md`](../docs/training-book/09-experiment-reference.md)
+- **Production Champion Weights:** [`trainedAI_network.json`](../trainedAI_network.json) (promoted from `dashboard/data/TF-B15_best_network.json`)
+
+For instructions on running new experiments and publishing results to the dashboard, see **[`README_QUICKSTART.md`](../README_QUICKSTART.md)** and **[`CONTEXT.md`](../CONTEXT.md)**.

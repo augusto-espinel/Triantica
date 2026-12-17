@@ -40,7 +40,7 @@ Reinforcement learning is different from supervised learning. There's no labeled
 </details>
 
 **In Triantica:**
-- **Agent**: The neural network policy and value architecture (`src/ai/NeuralNetwork.js` in Stage 1; `src/server/ConvNetwork.cjs` in Stages 2–5) that outputs move probabilities $\pi(a|s)$ and position evaluations $V(s)$.
+- **Agent**: The neural network policy and value architecture (`src/ai/NeuralNetwork.js` in Stage 1; `src/ai/ConvNetwork.cjs` in Stages 2–5) that outputs move probabilities $\pi(a|s)$ and position evaluations $V(s)$.
 - **Environment**: The $10 \times 10$ toroidal game board and rules engine (`src/core/GridManager.js`).
 - **State ($s_t$)**: The mathematical representation of the board from the active player's ego-centric perspective (evolving from a flat `401`-element vector to a canonical `10×10×18` spatial tensor).
 - **Action ($a_t$)**: Which triangle rotation (`0..3`) to place in which cell (`(x, y)`), giving $100 \times 4 = 400$ total action indices (`~35–60` legal on a typical turn).
